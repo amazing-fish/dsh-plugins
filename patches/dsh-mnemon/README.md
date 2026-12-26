@@ -4,6 +4,19 @@ Patches against the `dsh-mnemon` suite (recall tooling for the Mnemon memory
 system). Wiped by any `pnpm install` / plugin update in the profile — re-apply
 from the reference diffs by anchor, then `node --check`.
 
+| Diff | Against | What it carries |
+| --- | --- | --- |
+| `cordis.patch.yml@0.5.72.patch` | dsh-mnemon@0.5.72 (shipped `cordis.patch.yml`) | recall `timeoutMs` 10000 → 120000 for the `mnemon` row (1 hunk) |
+| `provider-hindsight-sync-retain@0.5.11.patch` | dsh-mnemon-provider-hindsight@0.5.11 | synchronous retain first (1 hunk, +43/-11) |
+| `provider-hindsight-sync-retain@0.5.6.patch` | …@0.5.6 | historical form of the same patch |
+| `memory-spaces-bounded-fanout@0.5.42.patch` | dsh-mnemon-source-memory-spaces@0.5.42 | `mapBounded` concurrency 2 (3 hunks, +19/-3) |
+| `memory-spaces-bounded-fanout@0.5.22.patch` | …@0.5.22 | historical form |
+
+Profile versions on the source machine at sync time (2026-12-26): dsh-mnemon
+0.5.72, dsh-mnemon-provider-hindsight 0.5.11, dsh-mnemon-source-memory-spaces
+0.5.42, dsh-mnemon-source-runtime 0.5.30 (pristine, no patch).
+`dsh-mnemon/lib/index.js` itself is byte-identical to the official 0.5.72.
+
 ## runtime-limits-and-workspace-scope (profile-layer config patch, no diff file)
 
 The `dsh-mnemon` host plugin reads its whole Config from its plugin row.
@@ -24,8 +37,13 @@ profile machine-shared.
 Patch mechanics (important): a profile-layer row with the same `id`
 **replaces the shipped `config` wholesale — it is never deep-merged**, so the
 profile row must restate every shipped field. Full restated row (field set
-verified against `dsh-mnemon@0.5.28`, re-verified on **0.5.33** (dsh 0.2.1-rc.2, 2026-10-20 — field set unchanged); re-derive on other versions; takes
-effect on the next dsh restart):
+verified against `dsh-mnemon@0.5.28`, re-verified on **0.5.33** (dsh 0.2.1-rc.2)
+and again on **0.5.72** (dsh 0.3.0-rc.4, 2026-12-26 — the shipped
+`cordis.patch.yml` carries the same fields; the only delta is `timeoutMs`, which
+the profile overrides to 120000, see the diff above). The two scope keys
+`storageScope` / `runtimeUserScope` are accepted by the schema but not restated
+by the shipped row. Re-derive on other versions; takes effect on the next dsh
+restart):
 
 ```yaml
 # in <dsh-profile>/cordis.patch.yml
@@ -91,14 +109,18 @@ save — omdsh-dev/dsh-mnemon#373; per-component storage scope + migration
 tooling (would make this whole section unnecessary) —
 omdsh-dev/dsh-mnemon#374.
 
-## recall-timeout-120s (config patch, no diff file)
+## recall-timeout-120s
 
-The `dsh-mnemon` host plugin declares its recall tool timeout in
-`cordis.patch.yml`. The stock value (10s, later 60s) is far below what large
-memory banks need when recall includes cross-encoder reranking.
+The `dsh-mnemon` host plugin declares its recall tool timeout in its own
+`cordis.patch.yml`. The stock value (10s, later 60s; **0.5.72 still ships
+10000**) is far below what large memory banks need when recall includes
+cross-encoder reranking. The fix is two-fold: the shipped row is raised by
+`cordis.patch.yml@0.5.72.patch` (10000 → 120000), and the profile override row
+above restates `timeoutMs: 120000` (a profile row replaces the shipped `config`
+wholesale).
 
 ```yaml
-# in dsh-mnemon/cordis.patch.yml
+# in dsh-mnemon/cordis.patch.yml (also restated in the profile override row)
 timeoutMs: 120000
 ```
 
@@ -118,9 +140,12 @@ only tightens the gate.
 
 ## provider-hindsight-sync-retain
 
-Reference diff: `provider-hindsight-sync-retain.patch` (against
-`dsh-mnemon-provider-hindsight@0.5.6`; earlier revisions 0.5.4/0.5.5 are
-covered by the same reference diff modulo context drift).
+Reference diff: `provider-hindsight-sync-retain@0.5.11.patch` (against
+`dsh-mnemon-provider-hindsight@0.5.11`, 1 hunk +43/-11, marker comments
+
+trace the port history: Ported to 0.5.5 / 0.5.6 / 0.5.7 / 0.5.8 / 0.5.11).
+Historical: `provider-hindsight-sync-retain@0.5.6.patch` (0.5.4/0.5.5 are
+covered by that diff modulo context drift).
 
 **0.5.6 port (2026-10-15):** the package slimmed down — `request` /
 `connection` / `headers` helpers moved to the shared
@@ -139,10 +164,14 @@ guard `\bHTTP (\d{3})\b` keeps working unchanged.
 
 ## memory-spaces-bounded-fanout
 
-Reference diff: `memory-spaces-bounded-fanout.patch` (against
-`dsh-mnemon-source-memory-spaces@0.5.19` (re-verified on **0.5.22**, 2026-10-20 — anchors unchanged); also applies verbatim to 0.5.18 —
-`search()` gained an `options` parameter in 0.5.18, older versions use the
-two-arg signature).
+Reference diff: `memory-spaces-bounded-fanout@0.5.42.patch` (against
+`dsh-mnemon-source-memory-spaces@0.5.42`, 3 hunks +19/-3: `async mapBounded(items,
+worker, concurrency = 2)` inserted before `search`, and
+`let batches = await this.mapBounded(spaces, async (body) => { … });` replacing the
+`Promise.all` fan-out; the comment still reads `// 2026-09-28 local patch (⑪):
+bound search fan-out to concurrency 2`). Historical: `…@0.5.22.patch` (against
+0.5.19, re-verified on 0.5.22, anchors unchanged; also applies verbatim to
+0.5.18 — `search()` gained an `options` parameter in 0.5.18).
 
 **Load-bearing, twice proven:** the 2026-10-14 package-update wave
 (source-memory-spaces 0.5.18 → 0.5.19) wiped the patch, and the next day the

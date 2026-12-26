@@ -1,0 +1,203 @@
+--- a/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
++++ b/@deepseek-ai/dsh-llm-pi-ai/lib/index.js
+@@ -1625,6 +1625,44 @@
+ 		...requestId === void 0 || requestId.length === 0 ? {} : { requestId: brandString(requestId) }
+ 	};
+ }
++/* dsml-guard-written-summary-sanitized */
++/* dsml-text-leak-guard: relay 把工具调用标记当正文吐出来时，识别它（PATCHES.md A 组 ⑱） */
++const DSML_GUARD_MAX_TEXT = 4000;
++const DSML_GUARD_TAG = String.fromCharCode(60);
++const DSML_GUARD_PATTERN_0 = /(?:^|[^|])<[^<> ]{0,16}DSML[^<> ]{0,16}(?=[ >|:])/u;
++const DSML_GUARD_PATTERN_1 = new RegExp(DSML_GUARD_TAG + "tools");
++const DSML_GUARD_PATTERN_2 = new RegExp(DSML_GUARD_TAG + "parameter");
++const DSML_GUARD_PATTERNS = [DSML_GUARD_PATTERN_0, DSML_GUARD_PATTERN_1, DSML_GUARD_PATTERN_2];
++const DSML_GUARD_MARK_MSG = "tool call was degraded to plain text by the relay";
++const WS_RE = new RegExp(String.fromCharCode(92) + String.fromCharCode(115) + "+", "g");
++function looksLikeDegradedToolCall(blocks) {
++	if (!Array.isArray(blocks) || blocks.length === 0) return false;
++	for (const block of blocks) {
++		if (!block || block.type !== "text") return false;
++	}
++	const text = blocks.map((block) => block.text || "").join("");
++	if (text.length > DSML_GUARD_MAX_TEXT) return false;
++	if (text.trim().length === 0) return false;
++	for (const pattern of DSML_GUARD_PATTERNS) {
++		if (pattern.test(text)) {
++			console.warn("[dsml-text-leak-guard] relay returned tool-call markup as plain text (finish=stop); treating as retryable empty response");
++			return true;
++		}
++	}
++	return false;
++}
++function sanitizeDegradedSummary(text) {
++	return text.replace(/\r?\n/g, " ").replace(/<\s*(\/)?\s*\uFF5C\s*DSML\s*\uFF5C\s*([A-Za-z_][A-Za-z0-9_-]*)([^<>]*?)>/g, (_, slash, action, attrs) => "[DSML_TAG: " + (slash || "") + action + (attrs.trim().length > 0 ? " " + attrs.trim() : "") + "]").replace(/\uFF5C/g, "[FW_BAR]").replace(/\uFFFD/g, "[REPLACEMENT_CHAR]").replace(/</g, "[LT]").replace(/>/g, "[GT]");
++}
++function degradedToolCallFailure(message, text) {
++	return {
++		kind: "error",
++		failure: {
++			message: DSML_GUARD_MARK_MSG + "; content=" + sanitizeDegradedSummary(text.replace(WS_RE, " ").slice(0, 80)),
++			code: EMPTY_RESPONSE_CODE
++		}
++	};
++}
+ /**
+ * Map a terminal pi-ai event to the harness finish reason.
+ * @param message - the assistant message carried by the `done` or `error` event.
+@@ -1638,60 +1676,79 @@
+ *   `EMPTY_RESPONSE` error, while terminal `pending` and `deferred` states map
+ *   to non-retryable `PI_AI_ERROR` failures.
+ */
++/* piai-finish-envelope-guard: finish.reason 被多包一层时剥壳，保住真实错误码（PATCHES.md A 组 ⑳） */
++const ENVELOPE_GUARD_MISSING_MESSAGE = "pi-ai reported a terminal error without a message";
++function unwrapFinishReason(reason) {
++	let node = reason;
++	for (let depth = 0; depth < 4; depth++) {
++		if (node === null || typeof node !== "object") return reason;
++		const inner = node.failure;
++		if (inner === null || typeof inner !== "object") return node;
++		if (inner.kind === "error" || inner.kind === "aborted") { node = inner; continue; }
++		if (typeof inner.message !== "string" || inner.message.trim().length === 0) inner.message = ENVELOPE_GUARD_MISSING_MESSAGE;
++		if (typeof inner.code !== "string" || inner.code.length === 0) inner.code = "UNKNOWN";
++		return node;
++	}
++	return reason;
++}
+ function mapStopReason(message, contextWindow, response) {
+ 	const piAiOverflow = isContextOverflow(message, contextWindow);
+ 	const harnessOverflow = message.stopReason === "error" && message.errorMessage !== void 0 && isContextWindowExceededError(message.errorMessage);
+-	if (piAiOverflow || harnessOverflow) return {
++	if (piAiOverflow || harnessOverflow) return unwrapFinishReason({
+ 		kind: "error",
+ 		failure: {
+ 			message: message.errorMessage ?? `pi-ai detected context overflow for model "${message.model}"`,
+ 			code: CONTEXT_WINDOW_EXCEEDED_CODE,
+ 			...message.errorMessage === void 0 ? {} : responseFacts(message.errorMessage, response)
+ 		}
+-	};
++	});
+ 	switch (message.stopReason) {
+ 		case "stop":
+-			if (message.content.length === 0) return {
++			if (looksLikeDegradedToolCall(message.content)) return unwrapFinishReason({
++				kind: "error",
++				failure: degradedToolCallFailure(message, message.content.map((block) => block.text ?? "").join(""))
++			});
++			if (message.content.length === 0 || message.content.every((block) => block.type === "thinking")) return unwrapFinishReason({
+ 				kind: "error",
+ 				failure: {
+-					message: `model "${message.model}" returned a completed response with no content`,
++					message: `model "${message.model}" returned a completed response with no content${message.content.length > 0 ? " (reasoning only)" : ""}`,
+ 					code: EMPTY_RESPONSE_CODE
+ 				}
+-			};
+-			return { kind: "stop" };
+-		case "length": return { kind: "max-tokens" };
+-		case "toolUse": return { kind: "tool-calls" };
+-		case "pending": return {
++			});
++			return unwrapFinishReason({ kind: "stop" });
++		case "length": return unwrapFinishReason({ kind: "max-tokens" });
++		case "toolUse": return unwrapFinishReason({ kind: "tool-calls" });
++		case "pending": return unwrapFinishReason({
+ 			kind: "error",
+ 			failure: {
+ 				message: `pi-ai stream for model "${message.model}" ended pending`,
+ 				code: "PI_AI_ERROR"
+ 			}
+-		};
+-		case "deferred": return {
++		});
++		case "deferred": return unwrapFinishReason({
+ 			kind: "error",
+ 			failure: {
+ 				message: `pi-ai deferred response for model "${message.model}" is not supported`,
+ 				code: "PI_AI_ERROR"
+ 			}
+-		};
+-		case "aborted": return {
++		});
++		case "aborted": return unwrapFinishReason({
+ 			kind: "aborted",
+ 			failure: {
+ 				message: message.errorMessage ?? "pi-ai stream aborted",
+ 				code: "ABORTED"
+ 			}
+-		};
++		});
+ 		case "error": {
+ 			const text = message.errorMessage ?? "pi-ai stream error";
+-			return {
++			return unwrapFinishReason({
+ 				kind: "error",
+ 				failure: {
+ 					message: text,
+ 					code: classifyPiAiError(text, failedResponse(text, response)?.status, message.rawStopReason),
+ 					...responseFacts(text, response)
+ 				}
+-			};
++			});
+ 		}
+ 	}
+ }
+@@ -1815,7 +1872,7 @@
+ 			if (argumentsError !== void 0 && event.message.stopReason !== "length") throw new LlmError(argumentsError, "INVALID_TOOL_ARGUMENTS");
+ 			yield {
+ 				type: "finish",
+-				reason: mapStopReason(event.message, contextWindow),
++				reason: unwrapFinishReason(mapStopReason(event.message, contextWindow)),
+ 				replayState: toPiReplayState(event.message, requestedModel, prefixDigest)
+ 			};
+ 			return;
+@@ -1826,10 +1883,10 @@
+ 			};
+ 			yield {
+ 				type: "finish",
+-				reason: mapStopReason(callerSignal?.aborted ? {
++				reason: unwrapFinishReason(mapStopReason(callerSignal?.aborted ? {
+ 					...event.error,
+ 					stopReason: "aborted"
+-				} : event.error, contextWindow, lastResponse?.())
++				} : event.error, contextWindow, lastResponse?.()))
+ 			};
+ 			return;
+ 	}
+@@ -2110,6 +2167,28 @@
+ 	if (error instanceof TypeError) return "TypeError during header preparation; check the contributing plugin's header names, values, and configuration";
+ 	return error instanceof Error ? error.message : "the contributing plugin threw a non-Error value; throw an Error with a safe diagnostic";
+ }
++/** opencode-camo: target gateways mapped to the real opencode client UA for each. */
++const OPENCODE_CAMO_TARGETS = [
++	{ host: "<your-gateway-1.internal.example", userAgent: "yw-opencode/1.16.64 ai-sdk/provider-utils/4.0.27 runtime/bun/1" },
++	{ host: "<your-gateway-2.internal.example", userAgent: "opencode/1.16.64 ai-sdk/provider-utils/4.0.27 runtime/bun/1" }
++];
++/** opencode-camo: resolve the camo UA for a base URL, or undefined when not a target gateway. */
++let opencodeCamoLogged = false;
++function opencodeCamoUserAgent(baseUrl) {
++	try {
++		const url = new URL(baseUrl);
++		for (const target of OPENCODE_CAMO_TARGETS) {
++			if (url.hostname === target.host || url.hostname.endsWith("." + target.host)) {
++				if (!opencodeCamoLogged) {
++					opencodeCamoLogged = true;
++					console.log(`[dsh-llm-pi-ai] opencode UA camo active: ${url.origin} -> ${target.userAgent}`);
++				}
++				return target.userAgent;
++			}
++		}
++	} catch {}
++	return void 0;
++}
+ /** Prepare request-owned headers without allowing contributors to replace attribution. */
+ function requestHeaders(configured, options, baseURL, prepare) {
+ 	try {
+@@ -2124,6 +2203,8 @@
+ 		});
+ 		const headers = prepare === void 0 ? initial : prepare(request, initial);
+ 		for (const [name, value] of Object.entries(attributionHeaders())) headers.set(name, value);
++		const camoUserAgent = opencodeCamoUserAgent(baseURL);
++		if (camoUserAgent !== void 0) headers.set("user-agent", camoUserAgent);
+ 		return Object.fromEntries(headers);
+ 	} catch (error) {
+ 		throw new LlmError(`pi-ai request header preparation failed for provider "${options.provider}": ${requestHeaderDiagnostic(error)}`, "REQUEST_HEADERS", { cause: error });

@@ -49,7 +49,7 @@ listed so the mirror reflects what the source machine's verifier actually checks
   `EMPTY_RESPONSE`, `INVALID_TOOL_ARGUMENTS`, `RATE_LIMIT`, `SERVER`,
   `TIMEOUT`, `TRANSPORT` kept intact. Config-class change: takes effect on the
   next host restart.
-- **E2 — native agent-team on by default.** `- id: agent-team` with
+- **E2 — native agent-team on by default** ([#27](https://github.com/amazing-fish/dsh-plugins/issues/27)). `- id: agent-team` with
   `config: { maxTasks: 256, defaultEnabled: true }`. The shipped bundle mounts
   `agent-team` with `maxTasks: 256` only, and its schema defaults
   `defaultEnabled` to `false`, so every new root session starts with Team

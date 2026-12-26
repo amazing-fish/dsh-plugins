@@ -1,86 +1,78 @@
-# Session list activity: count scheduled deliveries
+# dsh-api-session-controller patches
+
+Two patches over the session-list pipeline, both bundled inside `@deepseek-ai/dsh`:
+
+| Patch | Target packages | Files here |
+| --- | --- | --- |
+| Session list activity (A8) | `@deepseek-ai/dsh-llm-pi-ai`-independent: `@deepseek-ai/dsh-api-session-controller/lib/index.js` + `@deepseek-ai/dsh-session-query/lib/index.js` | `apply-session-activity.mjs`, `session-activity@0.3.0-rc.4.patch`, `session-list-metadata@0.3.0-rc.4.patch`, `heal-session-activity.py` |
+| Conversation-first rendering (A16/A17) | client half `@deepseek-ai/dsh-api-session-controller/lib/client.js` | `apply-conversation-first-rc3.mjs` (current, for the minified rc.3+ file), historical `conversation-first@0.2.1-rc.5.patch` |
+
+## Session list activity: schedule and goal deliveries count (A8)
 
 | | |
 | --- | --- |
-| Target | `@deepseek-ai/dsh` → bundled `@deepseek-ai/dsh-api-session-controller/lib/index.js` (two anchors: `applySessionListMetadata` + the host `ctx.on('session/event')` hook that emits `api-session/activity`) |
-| Symptom | A session driven by a DSH schedule (`schedule_create`) visibly refreshes its content, but the sidebar keeps showing the age of the last **human** prompt — e.g. "5天前" for a session whose scheduled run finished this morning. It also never bubbles up the list. |
-| Root cause | The list row time is `updatedAt = max(header.createdAt, sessionListMetadata.lastPromptAt)`, and that projection only advances on `user/message` whose `source.kind === 'user'`. A scheduled delivery is `createUserMessage({ source: { kind: 'schedule' } })`, so it is folded into the transcript but never into list metadata. The live-reorder signal `api-session/activity` carries the same `source.kind === 'user'` gate. |
-| Fix | Accept `source.kind === 'schedule'` next to `'user'` in both places (two single-line changes). |
-| Verified on | `@deepseek-ai/dsh` 0.2.1-rc.2 (dsh-api-session-controller 0.2.1-rc.2), 2026-10-26 |
+| Target | host `dsh-api-session-controller/lib/index.js` (event admission + the `ctx.on('session/event')` hook that emits `api-session/activity`) and `dsh-session-query/lib/index.js` (`applySessionListMetadata` → `lastPromptAt` and `stateVersion`) |
+| Symptom | A session driven by a DSH schedule or a persisted goal visibly refreshes its content, but the sidebar keeps showing the age of the last **human** prompt (e.g. "5天前" for a session whose scheduled run finished this morning) and never bubbles up the list |
+| Root cause | 0.2.1 era: row time is `updatedAt = max(header.createdAt, sessionListMetadata.lastPromptAt)`, and the projection only advanced on `user/message` with `source.kind === 'user'`; schedule/goal deliveries (and, in 0.3.0-rc.4, their event admission) were folded into the transcript but not into list metadata. The live-reorder signal `api-session/activity` carried the same single-kind gate |
+| Fix | 0.2.1: accept `schedule` next to `user`. 0.3.0-rc.4: also admit events whose source is `schedule` when they carry content, let the activity hook fire for `user` / `schedule` / `goal`, relax `lastPromptAt` in session-query the same way, and bump `stateVersion: 1` → `3` |
+| Verified on | `@deepseek-ai/dsh` 0.3.0-rc.4 (2026-12-26: `apply-session-activity.mjs --check` → both targets PATCHED). Earlier: dsh 0.2.1-rc.2 / controller 0.2.1-rc.2 (2026-10-26) |
 
-Upstream source (for the report, not for patching): the same two predicates live in
-`packages/api/session-controller/src/list.ts` (`applySessionListMetadata` and
-`updatedAt`) and `packages/api/session-controller/src/index.ts` (`api-session/activity`),
-with the delivery side in `packages/schedule/schedule/src/runtime.ts`
-(`source: { kind: 'schedule' }`).
+Reference diffs (current, core 0.3.0-rc.4):
 
-Reference diff: `session-list-activity@0.2.1-rc.2.patch` (+2 lines, two hunks).
-On Windows with `core.autocrlf=true`, `git apply` writes CRLF; compare against the
-install with line endings normalised, or just use `apply.mjs`.
+- `session-activity@0.3.0-rc.4.patch` — `dsh-api-session-controller/lib/index.js`, 2 hunks:
+  - A8-admitted: `event.data.source.kind === "schedule" && event.data.content.length > 0 ||`
+    added to the `user/message` admission predicate;
+  - A8-activity: marker `/* 2026-12-12 local patch: schedule/goal counts as activity (api-session/activity) */`
+    and the kind list allows `user`, `schedule`, `goal`.
+- `session-list-metadata@0.3.0-rc.4.patch` — `dsh-session-query/lib/index.js`, 2 hunks:
+  - `lastPromptAt` projection allows `user`/`schedule`/`goal`
+    (marker `/* 2026-12-12 local patch: schedule/goal counts as activity (lastPromptAt) */`);
+  - `stateVersion: 1` → `stateVersion: 3` (marker `/* … (stateVersion) */`).
 
-## Why the projection `stateVersion` is *not* bumped
+Historical diffs kept for the record: `session-list-activity@0.2.1-rc.2.patch`
+(+2 lines, `source.kind === 'schedule'` next to `'user'` in the same two
+predicates), `session-list-metadata-only@0.2.1-rc.2.patch` (if present), and the
+earlier `apply.mjs` from that era. The 0.3.0-rc.4 scripts are the live ones.
 
-Bumping it invalidates every cached `sessionListMetadata` row, and a cold (never opened)
-session then falls back to `header.createdAt` — the whole list would briefly show
-creation dates. Keeping `stateVersion: 1` means old rows stay valid and every row
-self-corrects on its next delivery. Rows frozen before the patch can be healed
-immediately with `heal-cache-rows.py`, which rewrites only
-`rows.sessionListMetadata.val.lastPromptAt` (never `ver`/`seq`) and reads session logs in
-both supported encodings — `.jsonl.zstd` and plain `.jsonl` (`compression: none`).
+### Why `stateVersion` is bumped on 0.3 and was not on 0.2.1
 
-## Behaviour change (accepted by the reporter)
+On 0.2.1 the projection was left at `stateVersion: 1` so existing cached rows
+stayed valid and self-corrected on their next delivery. On 0.3.0-rc.4 the
+projection's semantics changed (three source kinds + schedule admission), so the
+version is bumped to 3 to invalidate stale cached rows. Cold rows and the live
+index are then rebuilt from session logs on demand.
 
-Background schedules now push their session to the top of the sidebar and refresh its
-relative time. That is the point of the patch; if you prefer "list time = last human
-prompt", do not apply it. The wire schema description still says
-"Latest human-authored prompt time in the folded prefix" — cosmetic, left untouched.
-
-## Anchors
-
-```
-A  const lastPromptAt = event.type === "user/message" && event.data.source.kind === "user" ? event.time : state.lastPromptAt;
-B  if (event.type !== "user/message" || event.data.source.kind !== "user") return;
-```
-
-Both are unique in the file on 0.2.1-rc.2. Each edit prepends a marker comment
-containing `2026-10-26 local patch: schedule counts as activity`, so a presence check is
-`grep -c` == 2.
-
-## Usage
+### Usage
 
 ```bash
-node apply.mjs                      # auto-detect the dsh install
-node apply.mjs --dsh-root <dir>     # explicit: the @deepseek-ai/dsh directory
-node apply.mjs --check              # PATCHED / WIPED only
+node apply-session-activity.mjs --check          # read-only, both targets
+node apply-session-activity.mjs                  # apply (default: ~/npm-global/.../dsh root)
+node apply-session-activity.mjs --dsh-root <dir> # explicit @deepseek-ai/dsh directory
+node apply-session-activity.mjs --revert         # restore both targets from .pristine-* backups
 ```
 
-The two hunks are applied **independently**, so a half-applied file (one hunk only, or a
-marker comment edited away by hand) converges to the same result on the next run instead
-of refusing to continue; a real anchor change fails loud with exit 3 and leaves the file
-untouched. Verified against five starting states (pristine, each hunk alone, marker
-stripped, already patched) — every one lands on the same bytes as the deployed file.
+The script accepts `--dsh-root`, is idempotent and treats a half-applied file
+(one hunk only, or a hand-edited marker) as recoverable. `heal-session-activity.py`
+is a standalone remediation for rows that stayed frozen before the patch: it
+reads `.jsonl.zstd` and plain `.jsonl` session logs and rewrites only the
+projection's `lastPromptAt`, never `ver`/`seq`. Then **restart `dsh web`** —
+both are host-side modules loaded once at process start.
 
-Then **restart `dsh web`**: the controller is a host-side module, loaded once at process
-start.
+### Behaviour change (accepted)
 
-## Evidence (`evidence/`)
+Background schedules and goals now push their session to the top of the sidebar
+and refresh its relative time. If you prefer "list time = last human prompt",
+do not apply it. The wire schema description may still say
+"Latest human-authored prompt time" — cosmetic.
 
-- `fold-replay.txt` — the patched predicate replayed over three real session logs;
-  `lastPromptAt` lands on the delivery time instead of the last human prompt.
-- `list-after-restart.txt` — `POST /api/session/list` after a restart: the three
-  previously stuck sessions report today's delivery times, ranked 12/15/17 of 2670.
+## Conversation-first rendering (A16/A17)
 
-
----
-
-## Conversation-first rendering (`conversation-first@0.2.1-rc.5.patch`, A16/A17)
-
-Second defect in the same controller, fixed 2026-10-26: opening a session by id
-from a fresh tab waits for the full `session/list` (multi-MB) before rendering,
-because (1) `manager.resolveTarget()` throws `sessions.retain: unknown session`
-for any id missing from the list summaries, and (2) `projectList()` only builds
-placeholder rows for subagent addresses, so a retained top-level session has no
-row in `ListSnapshot.byId` and the workspace never mounts the main view.
+Opening a session by id from a fresh tab waited for the full `session/list`
+(multi-MB) before rendering, because (1) `manager.resolveTarget()` throws
+`sessions.retain: unknown session` for any id missing from the list summaries,
+and (2) `projectList()` only built placeholder rows for subagent addresses, so
+a retained top-level session had no row in `ListSnapshot.byId` and the
+workspace never mounted the main view.
 
 The patch (client half, 5 self-marked anchors, effective on page refresh
 without restart):
@@ -92,8 +84,12 @@ without restart):
 - A17d — placeholder `updatedAt: lastPromptAt ?? Date.now()` (avoids
   "56 years ago" side-bar artifacts until the real list arrives).
 
-Measured: first paint of a deep-linked session 7.16 s → 1.08–1.39 s while
-`session/list` itself still takes 6–7 s (fully decoupled). Replay tool:
-machine-local `~/.dsh/patches/apply-conversation-first.mjs` (5 idempotent
-anchors + `--check`); markers `A16 conversation-first` / `A17 conversation-first`.
-Replayed verbatim on 0.2.1-rc.5 (pristine identical to rc.2 for this file).
+Measured (0.2.1-rc.5, 2026-10-26): first paint of a deep-linked session
+7.16 s → 1.08–1.39 s while `session/list` still took 6–7 s.
+
+Reference diff: historical `conversation-first@0.2.1-rc.5.patch` against the
+**unminified** 0.2.1-rc.5 client. Since core 0.3.x the same file ships
+minified, so the live replayer is `apply-conversation-first-rc3.mjs`
+(5 idempotent exact-match edits, `--check` / `--revert` / `--dsh-root`);
+markers `A16 conversation-first` / `A17 conversation-first`. `--check` on
+core 0.3.0-rc.4 (2026-12-26): 5/5 PATCHED.

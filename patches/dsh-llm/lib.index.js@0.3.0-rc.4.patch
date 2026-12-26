@@ -1,0 +1,82 @@
+--- a/@deepseek-ai/dsh-llm/lib/index.js
++++ b/@deepseek-ai/dsh-llm/lib/index.js
+@@ -499,6 +499,22 @@
+ *
+ * @module @deepseek-ai/dsh-llm/adapter-failure
+ */
++/* llm-adapterfailure-envelope-guard: adapterFailureChunk 路径也剥壳，保住可重试错误码（PATCHES.md A 组 ㉑） */
++function unwrapAdapterFailure(error) {
++	const seen = new Set();
++	let node = error;
++	for (let depth = 0; depth < 5; depth++) {
++		if (node === null || typeof node !== "object" || seen.has(node)) return void 0;
++		seen.add(node);
++		let snapshot;
++		try { snapshot = failureSnapshot(node.failure); } catch (_sdkFailureGetter) { snapshot = void 0; }
++		if (snapshot !== void 0) return snapshot;
++		let cause;
++		try { cause = node.cause; } catch (_sdkCauseGetter) { cause = void 0; }
++		node = cause;
++	}
++	return void 0;
++}
+ /**
+ * Detach serializable provider facts from a value thrown by an adapter.
+ * @param value - arbitrary value thrown during adapter dispatch or iteration.
+@@ -507,7 +523,7 @@
+ */
+ function normalizeLlmFailure(value) {
+ 	const error = value instanceof Error ? value : new HarnessError(thrownMessage(value), "UNKNOWN", { cause: value });
+-	const carried = ownFailureSnapshot(error);
++	const carried = ownFailureSnapshot(error) ?? unwrapAdapterFailure(error);
+ 	if (carried !== void 0 && carried.code === ownErrorCode(error)) return carried;
+ 	return Object.freeze({
+ 		message: errorMessage(error),
+@@ -1664,6 +1680,17 @@
+ * another provider, whose code may be any string, is re-raised through
+ * {@link LlmError.fromFailure}.
+ */
++/* llmerror-empty-message-guard: 流式失败被包错一层、message 为空时恢复可读文案（PATCHES.md A 组 ⑲） */
++const LLMERROR_GUARD_MISSING_MESSAGE = "LlmError received a failure without a usable message (the upstream failure was wrapped twice; original was retryable)";
++function llmerrorGuardRecoverMessage(message, options) {
++	if (typeof message === "string" && message.trim().length > 0) return message;
++	let node = options;
++	for (let depth = 0; depth < 4 && node !== null && typeof node === "object"; depth++) {
++		if (typeof node.message === "string" && node.message.trim().length > 0) return LLMERROR_GUARD_MISSING_MESSAGE + " (original: " + node.message.trim() + ")";
++		node = node.failure !== null && typeof node.failure === "object" ? node.failure : node.cause;
++	}
++	return LLMERROR_GUARD_MISSING_MESSAGE;
++}
+ var LlmError = class LlmError extends HarnessError {
+ 	/** Serializable facts retained beside this live Error. */
+ 	failure;
+@@ -1673,6 +1700,12 @@
+ 	* @param options - optional cause and validated serializable provider facts.
+ 	*/
+ 	constructor(message, code, options) {
++		/* llmerror-empty-message-guard */
++		if (typeof message !== "string" || message.trim().length === 0) {
++			const recovered = llmerrorGuardRecoverMessage(message, options);
++			console.warn("[llmerror-empty-message-guard] LlmError got an empty message; recovered: " + recovered.slice(0, 200));
++			message = recovered;
++		}
+ 		if (typeof message !== "string" || message.length === 0) throw new Error("LlmError message must be a non-empty string");
+ 		if (typeof code !== "string" || code.length === 0) throw new Error("LlmError code must be a non-empty string");
+ 		if (options?.status !== void 0 && (!Number.isInteger(options.status) || options.status < 100 || options.status > 599)) throw new Error("LlmError status must be an integer from 100 through 599");
+@@ -1696,10 +1729,12 @@
+ 	* @returns an error carrying the failure's message, code, and provider facts.
+ 	*/
+ 	static fromFailure(failure, options) {
+-		return new LlmError(failure.message, failure.code, {
+-			...failure,
+-			...options
+-		});
++		return new LlmError(
++			typeof failure?.message === "string" && failure.message.trim().length > 0 ? failure.message : LLMERROR_GUARD_MISSING_MESSAGE,
++			typeof failure?.code === "string" && failure.code.length > 0 ? failure.code : "UNKNOWN",
++			{				...failure,
++				...options
++			});
+ 	}
+ };
+ /**

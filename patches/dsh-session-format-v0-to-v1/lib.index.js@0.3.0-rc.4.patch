@@ -1,0 +1,13 @@
+--- a/@deepseek-ai/dsh-session-format-v0-to-v1/lib/index.js
++++ b/@deepseek-ai/dsh-session-format-v0-to-v1/lib/index.js
+@@ -943,8 +943,8 @@
+ 		stringValue(section["text"], `${memberLabel} text`);
+ 	});
+ 	else if (source["sections"] !== void 0) throw new SessionFormatError(`${label} sections require snapshot form`);
+-	if (form === "notice") stringValue(source["summary"], `${label} summary`);
+-	else if (source["summary"] !== void 0) throw new SessionFormatError(`${label} summary requires notice form`);
++	/* 2026-12-02 local patch: v0 summary outside notice form is tolerated */
++	if (source["summary"] !== void 0) stringValue(source["summary"], `${label} summary`);
+ }
+ function sessionReferenceSourceValue(source, label, version) {
+ 	assertReleasedV0Keys(source, [

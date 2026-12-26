@@ -1,11 +1,6 @@
-diff --git a/openai/core/error.js b/openai/core/error.js
-index f169ce0..a23b3d3 100644
 --- a/openai/core/error.js
 +++ b/openai/core/error.js
-@@ -38,12 +38,15 @@ class APIError extends OpenAIError {
-     }
-     static generate(status, errorResponse, message, headers) {
-         if (!status || !headers) {
+@@ -41,6 +41,9 @@
              return new APIConnectionError({ message, cause: (0, errors_1.castToError)(errorResponse) });
          }
          const error = errorResponse?.['error'];
@@ -14,7 +9,4 @@ index f169ce0..a23b3d3 100644
 +        }
          if (status === 400) {
              return new BadRequestError(status, error, message, headers);
-         }
-         if (status === 401) {
-             return new AuthenticationError(status, error, message, headers);
          }

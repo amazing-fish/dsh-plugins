@@ -1,0 +1,38 @@
+diff --git a/packages/computer-use/cua-windows/native/entry/Accessibility.cs b/packages/computer-use/cua-windows/native/entry/Accessibility.cs
+index 1c5a3f1..96e8cb0 100644
+--- a/packages/computer-use/cua-windows/native/entry/Accessibility.cs
++++ b/packages/computer-use/cua-windows/native/entry/Accessibility.cs
+@@ -138,25 +138,14 @@ internal static class Accessibility
+         var hasSelection = false;
+         TextMatch? selection = null;
+         string? selectedText = null;
+-        if (!password && Flag(element, AutomationElement.IsTextPatternAvailableProperty))
+-        {
+-            var text = context.Ax(() => (TextPattern)element.GetCurrentPattern(TextPattern.Pattern));
+-            var document = context.Ax(() => text.DocumentRange);
+-            value = context.Ax(() => document.GetText(context.Config.MaxResponseBytes));
+-            hasValue = true;
+-            selectionWritable = context.Ax(() => text.SupportedTextSelection) != SupportedTextSelection.None;
+-            hasSelection = true;
+-            var ranges = context.Ax(text.GetSelection);
+-            if (ranges.Length == 1)
+-            {
+-                var prefix = context.Ax(document.Clone);
+-                context.Ax(() => { prefix.MoveEndpointByRange(TextPatternRangeEndpoint.End, ranges[0], TextPatternRangeEndpoint.Start); return true; });
+-                var start = context.Ax(() => prefix.GetText(context.Config.MaxResponseBytes)).Length;
+-                selectedText = context.Ax(() => ranges[0].GetText(context.Config.MaxResponseBytes));
+-                selection = new(start, selectedText.Length);
+-            }
+-        }
+-        var bounds = Property(element, AutomationElement.BoundingRectangleProperty) is System.Windows.Rect rectangle && !rectangle.IsEmpty
++        // Snapshot reads deliberately do not call TextPattern.GetText / TextPattern.GetSelection.
++        // On Chromium (Edge) text providers, UIAutomationClient's RawTextRange_GetText can raise an
++        // uncatchable AccessViolationException that terminates this helper process (observed as
++        // NATIVE_EXITED / NATIVE_CLEANUP on getState). Names, control types, patterns, bounds and
++        // ValuePattern / RangeValuePattern / TogglePattern values remain available; page text is
++        // still exposed through the Name property of the provider's Text / Document nodes.
++        // On-demand text selection (AccessibilityActions.ResolveSelectText) still uses TextPattern.
++                var bounds = Property(element, AutomationElement.BoundingRectangleProperty) is System.Windows.Rect rectangle && !rectangle.IsEmpty
+             ? ((double, double, double, double)?)(rectangle.X, rectangle.Y, rectangle.Width, rectangle.Height) : null;
+         var expanded = Property(element, ExpandCollapsePattern.ExpandCollapseStateProperty) is ExpandCollapseState state
+             ? state == ExpandCollapseState.Expanded ? true : state == ExpandCollapseState.Collapsed ? false : (bool?)null : null;

@@ -1,0 +1,11 @@
+--- a/dsh-mnemon/cordis.patch.yml
++++ b/dsh-mnemon/cordis.patch.yml
+@@ -40,7 +40,7 @@
+             tabEnabled: true
+             writeEnabled: true
+             remoteAccess: read-only
+-            timeoutMs: 10000
++            timeoutMs: 120000  # PATCH: recall 走 hindsight /memories/recall (CPU embed+rerank); 大 bank mid 实测 117-119s(2026-09-28 rerank 排序分批补丁后), 60s 不够; 120000 是 schema 上限(lib/index.js max(12e4)); 插件更新会冲掉, 见 ~/.dsh/patches/PATCHES.md
+             defaultRecallLimit: 10
+             embedding:
+               enabled: false

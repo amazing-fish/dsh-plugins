@@ -7,8 +7,8 @@
 > upgrade-companion docs. Historical machine report at the last sync:
 > `check-patches.ps1` **47/47 OK** on core `0.3.0-rc.4` — that is not a
 > repository verification run. Re-verify on your own installation before relying
-> on any patch. New patch records are filed as issues in this repo (e.g.
-> [#18](../../issues/18)).
+> on any patch. Patch records and follow-ups are tracked in this repo's
+> [issues](https://github.com/amazing-fish/dsh-plugins/issues).
 >
 > - **Plugins** — `skill-fuzzy-match` stays retired (DSH core ≥ 0.2.0 ships
 >   native `rankByName`; removed from this tree, survives in git history).

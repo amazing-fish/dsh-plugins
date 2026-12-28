@@ -367,7 +367,7 @@ test('CRLF preservation on apply and idempotent check', () => {
   }
 });
 
-test('strict --check rejects marker-only, legacy double-envelope A18/A18b, and partial states', () => {
+test('strict --check rejects marker-only, partial, anchor_miss, and legacy double-envelope A18/A18b states', () => {
   const iso = setupIsolatedHome();
   try {
     // Pure comments with every marker string
@@ -375,8 +375,24 @@ test('strict --check rejects marker-only, legacy double-envelope A18/A18b, and p
     const rMarker = runScript(A18_SCRIPT, ['--check', '--target', iso.piAiPath], iso.env);
     assert.equal(rMarker.status, 1);
     assert.match(rMarker.stdout, /state=marker_only/);
-    // Apply must refuse marker-only rather than corrupting it
     assert.equal(runScript(A18_SCRIPT, ['--target', iso.piAiPath], iso.env).status, 2);
+
+    // Partial state (helper function present, call site missing)
+    const partial = patchSource(makePiAiFixture()).output.replace(
+      'if (looksLikeDegradedToolCall(message.content))',
+      'if (false)',
+    );
+    fs.writeFileSync(iso.piAiPath, partial, 'utf8');
+    const rPartial = runScript(A18_SCRIPT, ['--check', '--target', iso.piAiPath], iso.env);
+    assert.equal(rPartial.status, 1);
+    assert.match(rPartial.stdout, /state=partial/);
+    assert.equal(runScript(A18_SCRIPT, ['--target', iso.piAiPath], iso.env).status, 2);
+
+    // Anchor miss state (no signals and anchors absent)
+    fs.writeFileSync(iso.piAiPath, 'export const unrelated = 1;\n', 'utf8');
+    const rMiss = runScript(A18_SCRIPT, ['--check', '--target', iso.piAiPath], iso.env);
+    assert.equal(rMiss.status, 1);
+    assert.match(rMiss.stdout, /state=anchor_miss/);
 
     // Legacy A18 (no sanitizer) and legacy A18b (double-wrapped) must fail --check
     fs.writeFileSync(iso.piAiPath, makeLegacyPiAiFixture({ withSanitizer: false }), 'utf8');
@@ -386,6 +402,61 @@ test('strict --check rejects marker-only, legacy double-envelope A18/A18b, and p
     fs.writeFileSync(iso.piAiPath, makeLegacyPiAiFixture({ withSanitizer: true, withSanitizeMark: false }), 'utf8');
     assert.equal(inspectSource(fs.readFileSync(iso.piAiPath, 'utf8')).state, 'legacy');
     assert.equal(runScript(A18_SCRIPT, ['--check', '--target', iso.piAiPath], iso.env).status, 1);
+
+    // Legacy guard must refuse to silently delete unrelated helper between stray comment and ANCHOR_A
+    const withUnrelated = `/* ${MARK}: note */\nfunction unrelatedHelper() { return 42; }\n` + makeLegacyPiAiFixture({ withSanitizer: true, withSanitizeMark: true });
+    assert.equal(inspectSource(withUnrelated).state, 'legacy');
+    const upUnrelated = patchSource(withUnrelated);
+    assert.equal(upUnrelated.status, 'upgraded');
+    assert.ok(upUnrelated.output.includes('function unrelatedHelper() { return 42; }'));
+  } finally {
+    iso.cleanup();
+  }
+});
+
+test('atomic writes preserve mode/symlink, revert preserves raw bytes, CLI handles dir/duplicate/symlink invocation', () => {
+  const iso = setupIsolatedHome();
+  try {
+    const realFile = path.join(iso.home, 'real-index.js');
+    const linkFile = path.join(iso.home, 'link-index.js');
+    const pristine = makePiAiFixture();
+    fs.writeFileSync(realFile, pristine, { encoding: 'utf8', mode: 0o640 });
+    fs.symlinkSync(realFile, linkFile);
+
+    // Symlink target updates real file and preserves symlink + 0640 mode
+    const app = runScript(A18_SCRIPT, ['--target', linkFile], iso.env);
+    assert.equal(app.status, 0, app.stderr);
+    assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true);
+    assert.equal(fs.statSync(realFile).mode & 0o777, 0o640);
+    assert.ok(fs.readFileSync(realFile, 'utf8').includes(FLAT_MARK));
+
+    // Directory target & duplicate --target fail closed
+    const rDir = runScript(A18_SCRIPT, ['--check', '--target', iso.home], iso.env);
+    assert.equal(rDir.status, 1);
+    assert.match(rDir.stderr, /not a regular file/);
+    assert.equal(runScript(A18_SCRIPT, ['--check', '--target', realFile, '--target', linkFile], iso.env).status, 1);
+
+    // Invoking script through symlink still executes CLI cleanly
+    const scriptLink = path.join(iso.home, 'apply-link.mjs');
+    fs.symlinkSync(A18_SCRIPT, scriptLink);
+    const viaLink = runScript(scriptLink, ['--check', '--target', realFile], iso.env);
+    assert.equal(viaLink.status, 0, viaLink.stderr);
+    assert.match(viaLink.stdout, /ALL PATCHED/);
+
+    // Binary-safe --revert restores raw bytes verbatim
+    const rawBackup = Buffer.from([0x2f, 0x2f, 0x20, 0xff, 0xfe, 0x0a]);
+    fs.writeFileSync(realFile + '.pristine-dsml', rawBackup);
+    assert.equal(runScript(A18_SCRIPT, ['--revert', '--target', realFile], iso.env).status, 0);
+    assert.equal(fs.readFileSync(realFile).equals(rawBackup), true);
+
+    // Fresh apply with pre-existing differing backup warns without overwriting backup
+    const oldBak = Buffer.from('/* OLD_VERSION_BACKUP */\n');
+    fs.writeFileSync(realFile, pristine, 'utf8');
+    fs.writeFileSync(realFile + '.pristine-dsml', oldBak);
+    const warnApp = runScript(A18_SCRIPT, ['--target', realFile], iso.env);
+    assert.equal(warnApp.status, 0);
+    assert.match(warnApp.stderr, /existing backup differs/);
+    assert.equal(fs.readFileSync(realFile + '.pristine-dsml').equals(oldBak), true);
   } finally {
     iso.cleanup();
   }
@@ -429,19 +500,23 @@ test('in-place upgrades from legacy A18, legacy A18b, and A18b+A20 preserve A20 
   }
 });
 
-test('detector true positives/negatives, thinking+text handling, and normal stopReason compatibility', () => {
+test('detector true positives/negatives (incl. CommonMark fences & run parity), toStreamChunks, and normal stopReason compatibility', async () => {
   const rt = loadPiAiRuntime(patchSource(makePiAiFixture()).output);
 
-  // True positives
+  // True positives (incl. backtick parity inversion, inline triple backticks, multi-UFFFD, leading unmatched backtick)
   for (const sample of [
     '<｜DSML｜invoke name="bash">',
     '<｜DSML｜function_calls\n>',
     '<\uFFFDDSML\uFFFDfunction_calls>',
+    '<\uFFFD\uFFFD\uFFFDDSML\uFFFD\uFFFD\uFFFDinvoke name="bash">',
     '<|DSML|invoke name="read">',
     '</｜DSML｜invoke>',
     '<tools>\nread\n</tools>',
     '<parameter name="cmd">ls</parameter>',
     'prefix <｜DSML｜invoke name="bash"> `echo hi`',
+    'Note ``foo ` bar`` <｜DSML｜invoke name="bash"> `x`',
+    'The delimiter is "```" (triple).\n<｜DSML｜invoke name="bash">\nEnd "```"',
+    '`<｜DSML｜invoke name="bash">',
   ]) {
     assert.equal(rt.looks([{ type: 'text', text: sample }]), true, `expected match for ${JSON.stringify(sample)}`);
   }
@@ -459,14 +534,39 @@ test('detector true positives/negatives, thinking+text handling, and normal stop
   assert.equal(mixedRes.failure.code, 'EMPTY_RESPONSE');
   assert.doesNotMatch(mixedRes.failure.message, /MUST NOT LEAK/);
 
-  // True negatives (zero false positives)
+  // toStreamChunks end-to-end streaming path yields flat finish.reason
+  async function* fakeEvents() {
+    yield {
+      type: 'done',
+      message: {
+        model: 'ads-flash',
+        usage: {},
+        stopReason: 'stop',
+        content: [{ type: 'text', text: '<\uFFFD\uFFFD\uFFFDDSML\uFFFD\uFFFD\uFFFDinvoke name="bash">' }],
+      },
+    };
+  }
+  const emitted = [];
+  for await (const chunk of rt.toStreamChunks(fakeEvents(), 128000)) emitted.push(chunk);
+  const finishChunk = emitted.find((c) => c.type === 'finish');
+  assert.equal(finishChunk.reason.kind, 'error');
+  assert.equal(finishChunk.reason.failure.code, 'EMPTY_RESPONSE');
+  assert.equal(finishChunk.reason.failure.kind, undefined);
+
+  // True negatives (zero false positives incl. nested 4-backtick fence, tilde fence, multi-line inline code, JSX/XML case sensitivity)
   for (const sample of [
     'In XML, wrap definitions in <toolset> tags.',
     'Use <parameters> to document CLI flags.',
     'Rename <parameterName> in the schema.',
+    'Render the <Tools /> component inside the sidebar.',
+    'List functions inside <TOOLS> tags.',
+    'Use <Parameter name="id" /> in the XML doc comment.',
     'Never emit raw `<DSML>` tokens in prose.',
     'Example:\n```xml\n<｜DSML｜invoke name="bash">\n<tools>\n```',
+    '````markdown\n```xml\n<｜DSML｜invoke name="bash">\n```\n````',
+    '~~~xml\n<｜DSML｜invoke name="bash">\n~~~',
     'Inline example `<｜DSML｜invoke name="bash">` explained here.',
+    'Example `note <｜DSML｜invoke\nname="bash">` here',
     'Literal regex prefix |<｜DSML｜invoke> in docs.',
     'a'.repeat(4001) + '<｜DSML｜invoke name="bash">',
     '   ',
@@ -491,12 +591,15 @@ test('detector true positives/negatives, thinking+text handling, and normal stop
   assert.equal(rt.mapStopReason({ model: 'm', stopReason: 'error', errorMessage: 'boom' }, 128000).kind, 'error');
 });
 
-test('A18b sanitizer: handles U+FFFD, prevents surrogate-pair splitting, caps length at 160 code points', () => {
+test('A18b sanitizer: handles U+FFFD (single/multi), strips control/bidi, prevents surrogate-pair splitting, caps at 160 code points', () => {
   const rt = loadPiAiRuntime(patchSource(makePiAiFixture()).output);
 
-  const ufffd = rt.fail({}, '<\uFFFDDSML\uFFFDfunction_calls>').message;
+  const ufffd = rt.fail({}, '<\uFFFD\uFFFD\uFFFDDSML\uFFFD\uFFFD\uFFFDfunction_calls>').message;
   assert.match(ufffd, /\[DSML_TAG: function_calls\]/);
   assert.doesNotMatch(ufffd, /<\uFFFD/);
+
+  const bidi = rt.san('<｜DSML｜invoke>\u001b[31m\u0007\u202e');
+  assert.equal(bidi, '[DSML_TAG: invoke][31m');
 
   const expanded = rt.san('\uFFFD'.repeat(80));
   assert.equal(Array.from(expanded).length, 160);
@@ -520,9 +623,12 @@ test('A19 / A20 / A21 compatibility regression with fixed A18 v2', () => {
 
     assert.equal(runScript(A18_SCRIPT, [], iso.env).status, 0);
     assert.equal(runScript(A20_SCRIPT, [], iso.env).status, 0);
+    assert.equal(runScript(A18_SCRIPT, ['--check'], iso.env).status, 0);
     assert.equal(runScript(A20_SCRIPT, ['--check'], iso.env).status, 0);
     assert.equal(runScript(A19_SCRIPT, [], iso.env).status, 0);
+    assert.equal(runScript(A19_SCRIPT, ['--check'], iso.env).status, 0);
     assert.equal(runScript(A21_SCRIPT, [], iso.env).status, 0);
+    assert.equal(runScript(A21_SCRIPT, ['--check'], iso.env).status, 0);
 
     const piAi = loadPiAiRuntime(fs.readFileSync(iso.piAiPath, 'utf8'));
     const llm = loadLlmRuntime(fs.readFileSync(iso.llmPath, 'utf8'));

@@ -14,12 +14,15 @@
 //      dsh-agent-loop/src/agent.ts LlmError.fromFailure(finish.failure) 契约。
 //   2) 全新安装补齐 SANITIZE_MARK 与扁平结构标记，杜绝新装后 --check 必败 / 重跑 exit 2。
 //   3) 修复检测器误报与漏报：允许 thinking + text 混合块（仅检测与摘要 text 块）；
-//      先 O(n) 剔除 Markdown 围栏/行内反引号代码；收紧 DSML/<tools>/<parameter name= 边界。
-//   4) 修复 A18b 摘要脱敏：同时识别 \uFF5C、\uFFFD、| 定界符，先脱敏再按 Unicode 码点截断，
-//      防止代理对劈裂与长度膨胀。
-//   5) 严格结构化 --check（拒绝 marker-only 与旧版双层态）、原地平滑升级（保留 A20 包装与
-//      已有 .pristine-dsml 备份）、CRLF 保留、同目录临时文件原子写、--target / --dsh-root
-//      与 fail-closed CLI 校验。每次命中仍打印一条 console.warn（并非进程级只打一次）。
+//      使用轻量 O(n) CommonMark 感知状态机剔除配对围栏（```/~~~，支持嵌套长度）与跨行行内
+//      反引号代码（按 run 长度配对，避免奇偶反转）；收紧 DSML（支持多 \uFFFD）与大小写敏感的
+//      <tools> / <parameter name=> 边界。
+//   4) 修复 A18b 摘要脱敏：同时识别 \uFF5C、\uFFFD、| 定界符，剥离控制/双向控制字符，
+//      先脱敏再按 Unicode 码点截断，防止代理对劈裂与长度膨胀。
+//   5) 严格结构化 --check（拒绝 marker-only、partial 与旧版双层态）、原地平滑升级（保留
+//      A20 包装、拒绝吞掉无关函数、保留已有 .pristine-dsml 备份并提示版本差异）、主导换行符
+//      保留、同目录临时文件原子写（保留原权限与软链目标）、--target / --dsh-root 与
+//      fail-closed CLI 校验。每次命中仍打印一条 console.warn（并非进程级只打一次）。
 //
 // 用法：
 //   node apply-dsml-text-leak-guard.mjs [--target <file> | --dsh-root <dir>]
@@ -29,7 +32,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 
 export const MARK = 'dsml-text-leak-guard';
 export const MARK_MSG = 'tool call was degraded to plain text by the relay';
@@ -43,7 +46,7 @@ export const ANCHOR_B = [
 ].join('\n');
 
 const OLD_CALL_EXPR = 'failure: degradedToolCallFailure(message, message.content.map((block) => block.text ?? "").join(""))';
-const NEW_CALL_EXPR = 'failure: degradedToolCallFailure(message, message.content.filter((block) => block && block.type === "text").map((block) => block.text ?? "").join(""))';
+const NEW_CALL_EXPR = 'failure: degradedToolCallFailure(message, message.content.filter((block) => block && block.type === "text" && typeof block.text === "string").map((block) => block.text).join(""))';
 
 const CALL_PREFIX_PLAIN = [
   '\t\tcase "stop":',
@@ -60,16 +63,24 @@ const CALL_PREFIX_A20 = [
   '\t\t\t});',
 ].join('\n');
 
+const ALLOWED_HELPER_NAMES = new Set([
+  'stripMarkdownCodeForDetection',
+  'looksLikeDegradedToolCall',
+  'sanitizeDegradedSummary',
+  'degradedToolCallFailure',
+]);
+
 const SUMMARY_FN = [
   'function sanitizeDegradedSummary(text) {',
   '\tconst normalized = String(text ?? "").replace(WS_RE, " ").trim();',
   '\tif (normalized.length === 0) return "";',
   '\tconst sanitized = normalized',
-  '\t\t.replace(/<\\s*(\\/)?\\s*[\\uFF5C\\uFFFD|]\\s*DSML\\s*[\\uFF5C\\uFFFD|]\\s*([A-Za-z_][A-Za-z0-9_-]*)([^<>]*?)>/g, (_, slash, action, attrs) => "[DSML_TAG: " + (slash || "") + action + (attrs.trim().length > 0 ? " " + attrs.trim() : "") + "]")',
+  '\t\t.replace(/<\\s*(\\/)?\\s*[\\uFF5C\\uFFFD|]+\\s*DSML\\s*[\\uFF5C\\uFFFD|]+\\s*([A-Za-z_][A-Za-z0-9_-]*)([^<>]*?)>/g, (_, slash, action, attrs) => "[DSML_TAG: " + (slash || "") + action + (attrs.trim().length > 0 ? " " + attrs.trim() : "") + "]")',
   '\t\t.replace(/\\uFF5C/g, "[FW_BAR]")',
   '\t\t.replace(/\\uFFFD/g, "[REPLACEMENT_CHAR]")',
   '\t\t.replace(/</g, "[LT]")',
-  '\t\t.replace(/>/g, "[GT]");',
+  '\t\t.replace(/>/g, "[GT]")',
+  '\t\t.replace(/[\\u0000-\\u001F\\u007F-\\u009F\\u202A-\\u202E\\u2066-\\u2069]/g, "");',
   '\tconst chars = Array.from(sanitized);',
   '\treturn chars.length > DSML_GUARD_MAX_SUMMARY ? chars.slice(0, DSML_GUARD_MAX_SUMMARY).join("") : sanitized;',
   '}',
@@ -81,25 +92,71 @@ const HELPERS = [
   `/* ${MARK}: relay 把工具调用标记当正文吐出来时，识别它（PATCHES.md A 组 ⑱ / Issue #29） */`,
   'const DSML_GUARD_MAX_TEXT = 4000;',
   'const DSML_GUARD_MAX_SUMMARY = 160;',
-  'const DSML_GUARD_PATTERN_0 = /(?:^|[^|｜`])<\\s*\\/?\\s*[\\uFF5C\\uFFFD|]\\s*DSML\\s*[\\uFF5C\\uFFFD|]\\s*[A-Za-z_][A-Za-z0-9_-]*(?=[\\s>\\/|:\\uFF5C\\uFFFD]|$)/u;',
-  'const DSML_GUARD_PATTERN_1 = /<\\s*\\/?\\s*tools(?=[\\s>\\/]|$)/i;',
-  'const DSML_GUARD_PATTERN_2 = /<\\s*parameter\\s+name\\s*=/i;',
+  'const DSML_GUARD_PATTERN_0 = /(?:^|[^|｜])<\\s*\\/?\\s*[\\uFF5C\\uFFFD|]+\\s*DSML\\s*[\\uFF5C\\uFFFD|]+\\s*[A-Za-z_][A-Za-z0-9_-]*(?=[\\s>\\/|:\\uFF5C\\uFFFD]|$)/u;',
+  'const DSML_GUARD_PATTERN_1 = /<\\s*\\/?\\s*tools(?=[\\s>\\/]|$)/;',
+  'const DSML_GUARD_PATTERN_2 = /<\\s*parameter\\s+name\\s*=/;',
   'const DSML_GUARD_PATTERNS = [DSML_GUARD_PATTERN_0, DSML_GUARD_PATTERN_1, DSML_GUARD_PATTERN_2];',
   `const DSML_GUARD_MARK_MSG = "${MARK_MSG}";`,
   'const WS_RE = /\\s+/g;',
-  'function stripMarkdownCodeSegments(text, delim) {',
-  '\tconst parts = text.split(delim);',
-  '\tif (parts.length < 3) return text;',
+  'function stripMarkdownCodeForDetection(text) {',
+  '\tconst lines = text.split("\\n");',
+  '\tconst keptLines = [];',
+  '\tlet fenceChar = "";',
+  '\tlet fenceLen = 0;',
+  '\tlet fenceBuffer = [];',
+  '\tfor (const line of lines) {',
+  '\t\tif (fenceChar.length === 0) {',
+  '\t\t\tconst open = line.match(/^ {0,3}(`{3,}|~{3,})(.*)$/);',
+  '\t\t\tif (open && (open[1][0] !== "`" || !open[2].includes("`"))) {',
+  '\t\t\t\tfenceChar = open[1][0];',
+  '\t\t\t\tfenceLen = open[1].length;',
+  '\t\t\t\tfenceBuffer = [line];',
+  '\t\t\t\tcontinue;',
+  '\t\t\t}',
+  '\t\t\tkeptLines.push(line);',
+  '\t\t} else {',
+  '\t\t\tfenceBuffer.push(line);',
+  '\t\t\tconst close = line.match(/^ {0,3}(`{3,}|~{3,})[ \\t\\r]*$/);',
+  '\t\t\tif (close && close[1][0] === fenceChar && close[1].length >= fenceLen) {',
+  '\t\t\t\tfenceChar = "";',
+  '\t\t\t\tfenceLen = 0;',
+  '\t\t\t\tfenceBuffer = [];',
+  '\t\t\t\tkeptLines.push(" ");',
+  '\t\t\t}',
+  '\t\t}',
+  '\t}',
+  '\tif (fenceBuffer.length > 0) keptLines.push(...fenceBuffer);',
+  '\tconst joined = keptLines.join("\\n");',
   '\tlet out = "";',
-  '\tfor (let i = 0; i < parts.length; i++) {',
-  '\t\tif (i % 2 === 0 || (parts.length % 2 === 0 && i === parts.length - 1)) out += parts[i];',
-  '\t\telse out += " ";',
+  '\tlet i = 0;',
+  '\twhile (i < joined.length) {',
+  '\t\tif (joined[i] !== "`") {',
+  '\t\t\tout += joined[i++];',
+  '\t\t\tcontinue;',
+  '\t\t}',
+  '\t\tlet runEnd = i;',
+  '\t\twhile (runEnd < joined.length && joined[runEnd] === "`") runEnd++;',
+  '\t\tconst runLen = runEnd - i;',
+  '\t\tlet j = runEnd;',
+  '\t\tlet closeStart = -1;',
+  '\t\twhile (j < joined.length) {',
+  '\t\t\tif (runLen >= 3 && joined[j] === "\\n") break;',
+  '\t\t\tif (joined[j] === "\\n" && joined[j + 1] === "\\n") break;',
+  '\t\t\tif (joined[j] !== "`") { j++; continue; }',
+  '\t\t\tlet k = j;',
+  '\t\t\twhile (k < joined.length && joined[k] === "`") k++;',
+  '\t\t\tif (k - j === runLen) { closeStart = j; break; }',
+  '\t\t\tj = k;',
+  '\t\t}',
+  '\t\tif (closeStart !== -1) {',
+  '\t\t\tout += " ";',
+  '\t\t\ti = closeStart + runLen;',
+  '\t\t} else {',
+  '\t\t\tout += joined.slice(i, runEnd);',
+  '\t\t\ti = runEnd;',
+  '\t\t}',
   '\t}',
   '\treturn out;',
-  '}',
-  'function stripMarkdownCodeForDetection(text) {',
-  '\tconst withoutFences = stripMarkdownCodeSegments(text, "```");',
-  '\treturn withoutFences.split("\\n").map((line) => stripMarkdownCodeSegments(line, "`")).join("\\n");',
   '}',
   'function looksLikeDegradedToolCall(blocks) {',
   '\tif (!Array.isArray(blocks) || blocks.length === 0) return false;',
@@ -164,12 +221,14 @@ export function parseCliArgs(argv) {
     } else if (arg === '--revert') {
       revert = true;
     } else if (arg === '--target') {
+      if (target !== undefined) return { error: 'ERROR: --target specified more than once' };
       const value = argv[++i];
       if (!value || value.startsWith('-')) {
         return { error: 'ERROR: --target requires a file path' };
       }
       target = value;
     } else if (arg === '--dsh-root') {
+      if (dshRoot !== undefined) return { error: 'ERROR: --dsh-root specified more than once' };
       const value = argv[++i];
       if (!value || value.startsWith('-')) {
         return { error: 'ERROR: --dsh-root requires a directory path' };
@@ -197,8 +256,10 @@ export function parseCliArgs(argv) {
 }
 
 function normalizeEol(src) {
+  const crlfCount = (src.match(/\r\n/g) ?? []).length;
+  const lfOnlyCount = (src.replace(/\r\n/g, '').match(/\n/g) ?? []).length;
   return {
-    eol: src.includes('\r\n') ? '\r\n' : '\n',
+    eol: crlfCount > lfOnlyCount ? '\r\n' : '\n',
     text: src.replace(/\r\n/g, '\n'),
   };
 }
@@ -211,25 +272,29 @@ function countOf(haystack, needle) {
   return haystack.split(needle).length - 1;
 }
 
+function hasOnlyAllowedHelpers(block) {
+  for (const m of block.matchAll(/\bfunction\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\(/g)) {
+    if (!ALLOWED_HELPER_NAMES.has(m[1])) return false;
+  }
+  return true;
+}
+
 function findHelperBlockRange(text) {
   const anchorIdx = text.indexOf(ANCHOR_A);
   if (anchorIdx === -1 || countOf(text, ANCHOR_A) !== 1) return null;
 
+  const prefix = text.slice(0, anchorIdx);
   const candidates = [
-    text.indexOf(`/* ${SANITIZE_MARK} */`),
-    text.indexOf(`/* ${FLAT_MARK} */`),
-    text.indexOf(`/* ${MARK}:`),
-  ].filter((idx) => idx !== -1 && idx < anchorIdx);
+    prefix.lastIndexOf(`/* ${SANITIZE_MARK} */`),
+    prefix.lastIndexOf(`/* ${FLAT_MARK} */`),
+    prefix.lastIndexOf(`/* ${MARK}:`),
+  ].filter((idx) => idx !== -1);
 
   if (candidates.length === 0) return null;
   const start = Math.min(...candidates);
   const block = text.slice(start, anchorIdx);
 
-  if (
-    block.includes('function unwrapFinishReason(')
-    || block.includes('function mapStopReason(')
-    || block.includes('function requestHeaders(')
-  ) {
+  if (!hasOnlyAllowedHelpers(block)) {
     return null;
   }
   return { start, end: anchorIdx, block };
@@ -316,7 +381,7 @@ export function inspectSource(rawSrc) {
 
   return {
     state,
-    hasA20Wrap: callA20Count === 1 || text.includes('return unwrapFinishReason({'),
+    hasA20Wrap: callA20Count === 1,
     checks,
   };
 }
@@ -330,8 +395,8 @@ export function patchSource(rawSrc) {
   }
 
   if (before.state === 'pristine') {
-    let out = text.replace(ANCHOR_A, HELPERS + '\n' + ANCHOR_A);
-    out = out.replace(ANCHOR_B, PATCH_B);
+    let out = text.replace(ANCHOR_A, () => HELPERS + '\n' + ANCHOR_A);
+    out = out.replace(ANCHOR_B, () => PATCH_B);
     const after = inspectSource(out);
     if (after.state !== 'patched') {
       return { status: 'error', exitCode: 3, message: 'ABORT: self-check failed after fresh apply — nothing written', inspection: after };
@@ -348,7 +413,7 @@ export function patchSource(rawSrc) {
     const a20ExportsBefore = countOf(text, 'unwrapFinishReason(mapStopReason(');
 
     let out = text.slice(0, helperRange.start) + HELPERS + '\n' + text.slice(helperRange.end);
-    out = out.replace(OLD_CALL_EXPR, NEW_CALL_EXPR);
+    out = out.replace(OLD_CALL_EXPR, () => NEW_CALL_EXPR);
 
     const a20Preserved = countOf(out, 'return unwrapFinishReason({') === a20ReturnsBefore
       && countOf(out, 'unwrapFinishReason(mapStopReason(') === a20ExportsBefore;
@@ -372,12 +437,19 @@ export function patchSource(rawSrc) {
   };
 }
 
-function atomicWriteFileSync(filePath, content) {
+function atomicWriteFileSync(filePath, content, mode) {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
   const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${Date.now()}`);
   try {
-    fs.writeFileSync(tmpPath, content, 'utf8');
+    if (Buffer.isBuffer(content)) {
+      fs.writeFileSync(tmpPath, content);
+    } else {
+      fs.writeFileSync(tmpPath, content, 'utf8');
+    }
+    if (mode !== undefined) {
+      fs.chmodSync(tmpPath, mode);
+    }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -387,6 +459,18 @@ function atomicWriteFileSync(filePath, content) {
     }
     throw err;
   }
+}
+
+function resolveTargetFile(targetPath) {
+  if (!fs.existsSync(targetPath)) {
+    return { error: 'ERROR: target not found -> ' + targetPath };
+  }
+  const realPath = fs.realpathSync(targetPath);
+  const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    return { error: 'ERROR: target is not a regular file -> ' + targetPath };
+  }
+  return { realPath, mode: stat.mode & 0o777, pristine: realPath + '.pristine-dsml' };
 }
 
 function printInspection(inspection) {
@@ -402,24 +486,27 @@ function main(argv = process.argv.slice(2)) {
     return 1;
   }
 
-  const { checkOnly, revert, target, pristine } = parsed;
-  if (!fs.existsSync(target)) {
-    console.error('ERROR: target not found -> ' + target);
+  const { checkOnly, revert, target } = parsed;
+  const resolved = resolveTargetFile(target);
+  if (resolved.error) {
+    console.error(resolved.error);
     return 1;
   }
+  const { realPath, mode, pristine } = resolved;
 
   if (revert) {
     if (!fs.existsSync(pristine)) {
       console.error('ERROR: no pristine backup at ' + pristine + ' — refusing to revert; nothing written');
       return 1;
     }
-    const backup = fs.readFileSync(pristine, 'utf8');
-    atomicWriteFileSync(target, backup);
+    const backupBytes = fs.readFileSync(pristine);
+    atomicWriteFileSync(realPath, backupBytes, mode);
     console.log('REVERTED from ' + pristine);
     return 0;
   }
 
-  const rawSrc = fs.readFileSync(target, 'utf8');
+  const rawBuf = fs.readFileSync(realPath);
+  const rawSrc = rawBuf.toString('utf8');
   if (checkOnly) {
     const inspection = inspectSource(rawSrc);
     printInspection(inspection);
@@ -433,7 +520,7 @@ function main(argv = process.argv.slice(2)) {
 
   const result = patchSource(rawSrc);
   if (result.status === 'already_patched') {
-    console.log('ALREADY_PATCHED -> ' + target);
+    console.log('ALREADY_PATCHED -> ' + realPath);
     return 0;
   }
   if (result.status === 'error') {
@@ -442,21 +529,33 @@ function main(argv = process.argv.slice(2)) {
     return result.exitCode;
   }
 
-  if (result.status === 'applied' && !fs.existsSync(pristine)) {
-    atomicWriteFileSync(pristine, rawSrc);
+  if (result.status === 'applied') {
+    if (!fs.existsSync(pristine)) {
+      atomicWriteFileSync(pristine, rawBuf, mode);
+    } else if (!fs.readFileSync(pristine).equals(rawBuf)) {
+      console.warn('WARN: existing backup differs from current target; preserving backup -> ' + pristine);
+    }
   }
-  atomicWriteFileSync(target, result.output);
+  atomicWriteFileSync(realPath, result.output, mode);
   if (result.status === 'upgraded') {
-    console.log('UPGRADED A18/A18b (flat failure v2) -> ' + target);
+    console.log('UPGRADED A18/A18b (flat failure v2) -> ' + realPath);
     console.log('pristine backup preserved -> ' + pristine);
   } else {
-    console.log('APPLIED -> ' + target);
+    console.log('APPLIED -> ' + realPath);
     console.log('pristine: ' + pristine);
   }
   return 0;
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
-if (isMain) {
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
   process.exit(main());
 }

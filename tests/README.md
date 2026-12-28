@@ -23,3 +23,8 @@ check/no-op behavior, leases before `ensure`, overlapping calls, long commands,
 abort/timeout/error cleanup, and identity/busy rechecks after asynchronous cleanup.
 Conversation-first checks run in an in-memory filesystem and verify missing,
 partial, marker-only, drifted, and fully installed states.
+
+`tests/dsml-text-leak-guard.test.mjs` runs fully offline (no external tarballs required):
+`node --test tests/dsml-text-leak-guard.test.mjs`. It verifies A18/A18b flat failure
+output, strict `--check`/upgrade/`--revert`/CRLF handling, detector/sanitizer boundaries,
+and compatibility regressions against existing A19/A20/A21 scripts in isolated temp dirs.

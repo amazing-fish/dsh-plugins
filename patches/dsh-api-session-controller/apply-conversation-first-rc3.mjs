@@ -8,18 +8,20 @@
  * 加固内容（Issue #31 / A9-rc3）：
  *   1) 移除 A17d 死表达式：updatedAt:previous?.updatedAt??Date.now() -> updatedAt:Date.now()
  *      （在 previous??{...} 右支中 previous 恒为 null/undefined），并支持从旧形态原地升级。
- *   2) 严格结构化 --check：逐项核验精确目标代码 e.to 唯一存在，杜绝 marker-only 假绿；
- *      区分 PATCHED / LEGACY / PENDING / MARKER_ONLY / MISSING / AMBIGUOUS(n)。
- *   3) 实现真正 --revert：从同目录 .pristine-cf 备份按原始字节原子还原；无备份拒绝写入。
- *   4) 支持 --target <file> 与 --dsh-root <dir>（互斥）；fail-closed 参数校验（拒绝
- *      --check --revert、缺参、重复参数、未知参数与目录目标）；保留主导 EOL、文件权限
- *      与软链目标；同目录临时文件原子写盘；写盘前复检全部 5 处目标代码。
+ *   2) 严格结构化 --check：逐项同时统计 to/legacyTo/from 出现次数，杜绝 marker-only 假绿与共存漏检；
+ *      区分 PATCHED / LEGACY / PENDING / CONFLICT / MARKER_ONLY / MISSING / AMBIGUOUS*(n)。
+ *   3) 实现真正 --revert：校验同目录 .pristine-cf 为常规文件（拒绝软链/目录/特殊文件），
+ *      按原始字节原子还原；无备份拒绝写入。仅在全部 5 处均为 PENDING（真正原始文件）时创建备份。
+ *   4) 支持 --target <file> 与 --dsh-root <dir>（互斥）；fail-closed 参数与 UTF-8 校验（拒绝
+ *      --check --revert、缺参、重复参数、未知参数、目录目标与非法 UTF-8 字节）；不改写无关行尾，
+ *      保留文件权限与软链目标；同目录随机后缀 wx 临时文件原子写盘；写盘前复检全部 5 处目标代码。
  *
  * 用法：
  *   node apply-conversation-first-rc3.mjs [--target <file> | --dsh-root <dir>]
  *   node apply-conversation-first-rc3.mjs --check [--target <file> | --dsh-root <dir>]
  *   node apply-conversation-first-rc3.mjs --revert [--target <file> | --dsh-root <dir>]
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -121,29 +123,23 @@ export function parseCliArgs(argv) {
   return { checkOnly, revert, target: resolvedTarget };
 }
 
-function normalizeEol(src) {
-  const crlfCount = (src.match(/\r\n/g) ?? []).length;
-  const lfOnlyCount = (src.replace(/\r\n/g, '').match(/\n/g) ?? []).length;
-  return {
-    eol: crlfCount > lfOnlyCount ? '\r\n' : '\n',
-    text: src.replace(/\r\n/g, '\n'),
-  };
-}
-
-function restoreEol(text, eol) {
-  return eol === '\r\n' ? text.replace(/\n/g, '\r\n') : text;
-}
-
 function countOf(haystack, needle) {
   return haystack.split(needle).length - 1;
 }
 
 export function inspectSource(rawSrc) {
-  const { text } = normalizeEol(rawSrc);
   const results = [];
 
   for (const edit of EDITS) {
-    const toCount = countOf(text, edit.to);
+    const toCount = countOf(rawSrc, edit.to);
+    const legacyCount = edit.legacyTo ? countOf(rawSrc, edit.legacyTo) : 0;
+    const fromCount = countOf(rawSrc, edit.from);
+    const presentKinds = (toCount > 0 ? 1 : 0) + (legacyCount > 0 ? 1 : 0) + (fromCount > 0 ? 1 : 0);
+
+    if (presentKinds > 1) {
+      results.push({ id: edit.id, state: 'CONFLICT' });
+      continue;
+    }
     if (toCount === 1) {
       results.push({ id: edit.id, state: 'PATCHED' });
       continue;
@@ -152,18 +148,14 @@ export function inspectSource(rawSrc) {
       results.push({ id: edit.id, state: `AMBIGUOUS_PATCHED(${toCount})` });
       continue;
     }
-    if (edit.legacyTo) {
-      const legacyCount = countOf(text, edit.legacyTo);
-      if (legacyCount === 1) {
-        results.push({ id: edit.id, state: 'LEGACY' });
-        continue;
-      }
-      if (legacyCount > 1) {
-        results.push({ id: edit.id, state: `AMBIGUOUS_LEGACY(${legacyCount})` });
-        continue;
-      }
+    if (legacyCount === 1) {
+      results.push({ id: edit.id, state: 'LEGACY' });
+      continue;
     }
-    const fromCount = countOf(text, edit.from);
+    if (legacyCount > 1) {
+      results.push({ id: edit.id, state: `AMBIGUOUS_LEGACY(${legacyCount})` });
+      continue;
+    }
     if (fromCount === 1) {
       results.push({ id: edit.id, state: 'PENDING' });
       continue;
@@ -172,7 +164,7 @@ export function inspectSource(rawSrc) {
       results.push({ id: edit.id, state: `AMBIGUOUS(${fromCount})` });
       continue;
     }
-    if (text.includes(edit.marker)) {
+    if (rawSrc.includes(edit.marker)) {
       results.push({ id: edit.id, state: 'MARKER_ONLY' });
       continue;
     }
@@ -186,11 +178,10 @@ export function inspectSource(rawSrc) {
 }
 
 export function patchSource(rawSrc) {
-  const { eol, text } = normalizeEol(rawSrc);
   const before = inspectSource(rawSrc);
 
   if (before.allPatched) {
-    return { status: 'already_patched', output: rawSrc, results: before.results };
+    return { status: 'already_patched', allPending: false, output: rawSrc, results: before.results };
   }
 
   const bad = before.results.filter((r) => r.state !== 'PATCHED' && r.state !== 'LEGACY' && r.state !== 'PENDING');
@@ -203,10 +194,10 @@ export function patchSource(rawSrc) {
     };
   }
 
-  const hadPending = before.results.some((r) => r.state === 'PENDING');
+  const allPending = before.results.every((r) => r.state === 'PENDING');
   const hadLegacy = before.results.some((r) => r.state === 'LEGACY');
 
-  let out = text;
+  let out = rawSrc;
   const applied = [];
   for (const r of before.results) {
     const edit = EDITS.find((e) => e.id === r.id);
@@ -231,32 +222,51 @@ export function patchSource(rawSrc) {
     };
   }
 
+  const status = allPending ? 'applied' : hadLegacy ? 'upgraded' : 'repaired';
   return {
-    status: hadLegacy && !hadPending ? 'upgraded' : 'applied',
-    output: restoreEol(out, eol),
+    status,
+    allPending,
+    output: out,
     results: applied,
   };
+}
+
+function inspectBackupPath(pristine) {
+  let st;
+  try {
+    st = fs.lstatSync(pristine);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { exists: false };
+    return { error: `ERROR: cannot inspect backup ${pristine}: ${err.message}` };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { error: `ERROR: backup path is not a regular file (refusing symlink/directory/special) -> ${pristine}` };
+  }
+  return { exists: true };
 }
 
 function atomicWriteFileSync(filePath, content, mode) {
   const dir = path.dirname(filePath);
   const base = path.basename(filePath);
-  const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${Date.now()}`);
+  const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`);
+  let created = false;
   try {
-    if (Buffer.isBuffer(content)) {
-      fs.writeFileSync(tmpPath, content, mode === undefined ? undefined : { mode });
-    } else {
-      fs.writeFileSync(tmpPath, content, mode === undefined ? 'utf8' : { encoding: 'utf8', mode });
-    }
+    const opts = Buffer.isBuffer(content)
+      ? { flag: 'wx', ...(mode === undefined ? {} : { mode }) }
+      : { encoding: 'utf8', flag: 'wx', ...(mode === undefined ? {} : { mode }) };
+    fs.writeFileSync(tmpPath, content, opts);
+    created = true;
     if (mode !== undefined) {
       fs.chmodSync(tmpPath, mode);
     }
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore temp cleanup failure after primary write error
+    if (created) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure after primary write error
+      }
     }
     throw err;
   }
@@ -289,7 +299,12 @@ function main(argv = process.argv.slice(2)) {
   const { realPath, mode, pristine } = resolved;
 
   if (parsed.revert) {
-    if (!fs.existsSync(pristine)) {
+    const bak = inspectBackupPath(pristine);
+    if (bak.error) {
+      console.error(bak.error);
+      return 1;
+    }
+    if (!bak.exists) {
       console.error('ERROR: no pristine backup at ' + pristine + ' — refusing to revert; nothing written');
       return 1;
     }
@@ -300,7 +315,13 @@ function main(argv = process.argv.slice(2)) {
   }
 
   const rawBuf = fs.readFileSync(realPath);
-  const rawSrc = rawBuf.toString('utf8');
+  let rawSrc;
+  try {
+    rawSrc = new TextDecoder('utf-8', { fatal: true }).decode(rawBuf);
+  } catch (err) {
+    console.error(`ERROR: target is not valid UTF-8 (${err.message}) -> ${realPath}`);
+    return 1;
+  }
 
   if (parsed.checkOnly) {
     const inspection = inspectSource(rawSrc);
@@ -326,21 +347,41 @@ function main(argv = process.argv.slice(2)) {
     return result.exitCode;
   }
 
-  if (result.status === 'applied') {
-    if (!fs.existsSync(pristine)) {
-      atomicWriteFileSync(pristine, rawBuf, mode);
-    } else if (!fs.readFileSync(pristine).equals(rawBuf)) {
-      console.warn('WARN: existing backup differs from current target; preserving backup -> ' + pristine);
+  const bak = inspectBackupPath(pristine);
+  let backupNote;
+  if (result.allPending) {
+    if (bak.error) {
+      console.error(bak.error);
+      return 1;
     }
+    if (!bak.exists) {
+      atomicWriteFileSync(pristine, rawBuf, mode);
+      backupNote = 'pristine -> ' + pristine;
+    } else {
+      if (!fs.readFileSync(pristine).equals(rawBuf)) {
+        console.warn('WARN: existing backup differs from current target; preserving backup -> ' + pristine);
+      }
+      backupNote = 'pristine backup preserved -> ' + pristine;
+    }
+  } else if (bak.error) {
+    console.warn('WARN: backup path is not a regular file; leaving it untouched -> ' + pristine);
+    backupNote = 'pristine backup untouched (non-regular path) -> ' + pristine;
+  } else if (bak.exists) {
+    backupNote = 'pristine backup preserved -> ' + pristine;
+  } else {
+    console.warn('WARN: target was not pristine; skipping backup creation -> ' + pristine);
+    backupNote = 'pristine backup NOT created (target was not pristine) -> ' + pristine;
   }
+
   atomicWriteFileSync(realPath, result.output, mode);
   if (result.status === 'upgraded') {
     console.log('\nUPGRADED ' + realPath);
-    console.log('pristine backup preserved -> ' + pristine);
+  } else if (result.status === 'repaired') {
+    console.log('\nREPAIRED ' + realPath);
   } else {
     console.log('\nWRITTEN ' + realPath);
-    console.log('pristine -> ' + pristine);
   }
+  console.log(backupNote);
   return 0;
 }
 

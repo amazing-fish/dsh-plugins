@@ -152,7 +152,7 @@ test('strict --check rejects marker-only, partial, missing, and ambiguous anchor
     assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
     assert.equal(fs.readFileSync(iso.target, 'utf8'), markerOnly);
 
-    // Partial (4/5 patched, A17c reverted)
+    // Drifted (4/5 patched, A17c anchor missing)
     const full = patchSource(makePristineClientFixture()).output;
     const partial = full.replace(EDITS[4].to, 'DRIFTED_A17C');
     fs.writeFileSync(iso.target, partial, 'utf8');
@@ -161,23 +161,58 @@ test('strict --check rejects marker-only, partial, missing, and ambiguous anchor
     assert.match(rP.stdout, /A17c\s+MISSING/);
     assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
 
-    // Ambiguous duplicate anchor
+    // Ambiguous duplicate anchors: PENDING(2), PATCHED(2), LEGACY(2)
     const dup = makePristineClientFixture() + '\n' + EDITS[0].from + '\n';
     fs.writeFileSync(iso.target, dup, 'utf8');
     const rDup = runScript(['--check', '--target', iso.target], iso.env);
     assert.equal(rDup.status, 1);
     assert.match(rDup.stdout, /AMBIGUOUS\(2\)/);
     assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
+
+    const dupPatched = full + '\n' + EDITS[0].to + '\n';
+    fs.writeFileSync(iso.target, dupPatched, 'utf8');
+    const rDupP = runScript(['--check', '--target', iso.target], iso.env);
+    assert.equal(rDupP.status, 1);
+    assert.match(rDupP.stdout, /AMBIGUOUS_PATCHED\(2\)/);
+    assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
+
+    const a17d = EDITS.find((e) => e.id === 'A17d');
+    const legacy = full.replace(a17d.to, a17d.legacyTo);
+    const dupLegacy = legacy + '\n' + a17d.legacyTo + '\n';
+    fs.writeFileSync(iso.target, dupLegacy, 'utf8');
+    const rDupL = runScript(['--check', '--target', iso.target], iso.env);
+    assert.equal(rDupL.status, 1);
+    assert.match(rDupL.stdout, /AMBIGUOUS_LEGACY\(2\)/);
+    assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
+
+    // Coexisting to/legacyTo/from states must fail closed as CONFLICT
+    const coexistCases = [
+      { id: 'A16', content: full + '\n' + EDITS[0].from + '\n' },
+      { id: 'A17d', content: full + '\n' + a17d.legacyTo + '\n' },
+      { id: 'A17d', content: legacy + '\n' + a17d.from + '\n' },
+    ];
+    for (const c of coexistCases) {
+      fs.writeFileSync(iso.target, c.content, 'utf8');
+      const rC = runScript(['--check', '--target', iso.target], iso.env);
+      assert.equal(rC.status, 1);
+      assert.match(rC.stdout, new RegExp(`${c.id}\\s+CONFLICT`));
+      assert.equal(runScript(['--target', iso.target], iso.env).status, 2);
+      assert.equal(fs.readFileSync(iso.target, 'utf8'), c.content);
+    }
   } finally {
     iso.cleanup();
   }
 });
 
-test('in-place upgrade from legacy A17d dead expression preserves .pristine-cf backup', () => {
+test('in-place upgrade and partial repair do not fabricate .pristine-cf backups', () => {
   const iso = setupIsolatedEnv();
   try {
     const a17d = EDITS.find((e) => e.id === 'A17d');
-    const legacy = patchSource(makePristineClientFixture()).output.replace(a17d.to, a17d.legacyTo);
+    const a17c = EDITS.find((e) => e.id === 'A17c');
+    const full = patchSource(makePristineClientFixture()).output;
+    const legacy = full.replace(a17d.to, a17d.legacyTo);
+
+    // Legacy A17d with existing backup preserves backup
     const sentinel = '/* ORIGINAL_CF_BACKUP */\n';
     fs.writeFileSync(iso.target, legacy, 'utf8');
     fs.writeFileSync(iso.pristine, sentinel, 'utf8');
@@ -193,12 +228,46 @@ test('in-place upgrade from legacy A17d dead expression preserves .pristine-cf b
     assert.equal(fs.readFileSync(iso.pristine, 'utf8'), sentinel);
     assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
     assert.doesNotMatch(fs.readFileSync(iso.target, 'utf8'), /previous\?\.updatedAt\?\?Date\.now\(\)/);
+
+    // Legacy A17d without backup upgrades cleanly and skips creating .pristine-cf
+    fs.rmSync(iso.pristine, { force: true });
+    fs.writeFileSync(iso.target, legacy, 'utf8');
+    const upNoBak = runScript(['--target', iso.target], iso.env);
+    assert.equal(upNoBak.status, 0, upNoBak.stderr);
+    assert.match(upNoBak.stdout, /UPGRADED/);
+    assert.match(upNoBak.stderr, /skipping backup creation/);
+    assert.equal(fs.existsSync(iso.pristine), false);
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
+
+    // Mixed PENDING (A17c) + LEGACY (A17d) upgrades both without creating .pristine-cf
+    const mixed = legacy.replace(a17c.to, a17c.from);
+    fs.writeFileSync(iso.target, mixed, 'utf8');
+    const chkMixed = runScript(['--check', '--target', iso.target], iso.env);
+    assert.equal(chkMixed.status, 1);
+    assert.match(chkMixed.stdout, /A17d\s+LEGACY/);
+    assert.match(chkMixed.stdout, /A17c\s+PENDING/);
+    const upMixed = runScript(['--target', iso.target], iso.env);
+    assert.equal(upMixed.status, 0, upMixed.stderr);
+    assert.match(upMixed.stdout, /UPGRADED/);
+    assert.match(upMixed.stderr, /skipping backup creation/);
+    assert.equal(fs.existsSync(iso.pristine), false);
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
+
+    // Partial 4/5 PATCHED + 1/5 PENDING repairs A17c without creating .pristine-cf
+    const partialPending = full.replace(a17c.to, a17c.from);
+    fs.writeFileSync(iso.target, partialPending, 'utf8');
+    const repair = runScript(['--target', iso.target], iso.env);
+    assert.equal(repair.status, 0, repair.stderr);
+    assert.match(repair.stdout, /REPAIRED/);
+    assert.match(repair.stderr, /skipping backup creation/);
+    assert.equal(fs.existsSync(iso.pristine), false);
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
   } finally {
     iso.cleanup();
   }
 });
 
-test('CLI guards, CRLF preservation, symlink/mode preservation, binary-safe revert, and symlink invocation', () => {
+test('CLI guards, invalid UTF-8 rejection, mixed-EOL preservation, symlink/mode preservation, backup validation, and symlink invocation', () => {
   const iso = setupIsolatedEnv();
   try {
     const pristine = makePristineClientFixture();
@@ -214,7 +283,29 @@ test('CLI guards, CRLF preservation, symlink/mode preservation, binary-safe reve
     assert.equal(runScript(['--check', '--target', iso.tmp], iso.env).status, 1);
     assert.equal(fs.readFileSync(iso.target, 'utf8'), pristine);
 
-    // CRLF preservation
+    // Invalid UTF-8 bytes fail closed without rewriting
+    const badUtf8 = Buffer.concat([Buffer.from(pristine, 'utf8'), Buffer.from([0xff, 0xfe, 0x80])]);
+    fs.writeFileSync(iso.target, badUtf8);
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 1);
+    const badApp = runScript(['--target', iso.target], iso.env);
+    assert.equal(badApp.status, 1);
+    assert.match(badApp.stderr, /not valid UTF-8/);
+    assert.equal(fs.readFileSync(iso.target).equals(badUtf8), true);
+    assert.equal(fs.existsSync(iso.pristine), false);
+
+    // Mixed-EOL file leaves unrelated line endings untouched
+    const lines = pristine.split('\n');
+    const mixedEol = `${lines[0]}\r\n${lines[1]}\n// unrelated-crlf\r\n// unrelated-lf\n`;
+    fs.writeFileSync(iso.target, mixedEol, 'utf8');
+    assert.equal(runScript(['--target', iso.target], iso.env).status, 0);
+    const mixedOut = fs.readFileSync(iso.target, 'utf8');
+    assert.ok(mixedOut.endsWith('\n// unrelated-crlf\r\n// unrelated-lf\n'));
+    assert.ok(mixedOut.includes(EDITS[0].to) && mixedOut.includes('\r\nclass Service'));
+    assert.equal(mixedOut.split('\r\n').length - 1, 2);
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
+
+    // Pure CRLF preservation
+    fs.rmSync(iso.pristine, { force: true });
     fs.writeFileSync(iso.target, pristine.replace(/\n/g, '\r\n'), 'utf8');
     assert.equal(runScript(['--target', iso.target], iso.env).status, 0);
     const crlfOut = fs.readFileSync(iso.target, 'utf8');
@@ -222,11 +313,12 @@ test('CLI guards, CRLF preservation, symlink/mode preservation, binary-safe reve
     assert.equal(crlfOut.replace(/\r\n/g, '').includes('\n'), false);
     assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
 
-    // Symlink target + 0640 mode preservation + symlink script invocation
+    // Symlink target + 0640 mode preservation (explicit chmodSync avoids umask) + symlink script invocation
     const realFile = path.join(iso.tmp, 'real-client.js');
     const linkFile = path.join(iso.tmp, 'link-client.js');
     const scriptLink = path.join(iso.tmp, 'apply-cf-link.mjs');
-    fs.writeFileSync(realFile, pristine, { encoding: 'utf8', mode: 0o640 });
+    fs.writeFileSync(realFile, pristine, 'utf8');
+    fs.chmodSync(realFile, 0o640);
     fs.symlinkSync(realFile, linkFile);
     fs.symlinkSync(RC3_SCRIPT, scriptLink);
     const app = runScript(['--target', linkFile], iso.env, scriptLink);
@@ -234,6 +326,27 @@ test('CLI guards, CRLF preservation, symlink/mode preservation, binary-safe reve
     assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true);
     assert.equal(fs.statSync(realFile).mode & 0o777, 0o640);
     assert.equal(runScript(['--check', '--target', realFile], iso.env, scriptLink).status, 0);
+
+    // Non-regular backup paths (directory and symlink) rejected on --revert and pristine apply
+    const dirBackupTarget = path.join(iso.tmp, 'dir-bak-client.js');
+    fs.writeFileSync(dirBackupTarget, pristine, 'utf8');
+    fs.mkdirSync(dirBackupTarget + '.pristine-cf');
+    const revDir = runScript(['--revert', '--target', dirBackupTarget], iso.env);
+    assert.equal(revDir.status, 1);
+    assert.match(revDir.stderr, /not a regular file/);
+    assert.equal(runScript(['--target', dirBackupTarget], iso.env).status, 1);
+    assert.equal(fs.readFileSync(dirBackupTarget, 'utf8'), pristine);
+
+    const symBackupTarget = path.join(iso.tmp, 'sym-bak-client.js');
+    const symBackupDest = path.join(iso.tmp, 'outside-backup.js');
+    fs.writeFileSync(symBackupTarget, pristine, 'utf8');
+    fs.writeFileSync(symBackupDest, '/* DO_NOT_READ_OR_OVERWRITE */\n', 'utf8');
+    fs.symlinkSync(symBackupDest, symBackupTarget + '.pristine-cf');
+    const revSym = runScript(['--revert', '--target', symBackupTarget], iso.env);
+    assert.equal(revSym.status, 1);
+    assert.match(revSym.stderr, /not a regular file/);
+    assert.equal(runScript(['--target', symBackupTarget], iso.env).status, 1);
+    assert.equal(fs.readFileSync(symBackupTarget, 'utf8'), pristine);
 
     // Binary-safe --revert & differing backup warning
     const rawBackup = Buffer.from([0x2f, 0x2f, 0x20, 0xff, 0xfe, 0x0a]);

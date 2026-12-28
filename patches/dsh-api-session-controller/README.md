@@ -81,15 +81,23 @@ without restart):
 - A17a — build placeholder rows for retained top-level sessions too;
 - A17b — conditional expansion of `parentId`/`origin`;
 - A17c — re-project for any retained id missing a row;
-- A17d — placeholder `updatedAt: lastPromptAt ?? Date.now()` (avoids
-  "56 years ago" side-bar artifacts until the real list arrives).
+- A17d — placeholder `updatedAt: Date.now()` in `apply-conversation-first-rc3.mjs`
+  (avoids "56 years ago" side-bar artifacts until the real list arrives; the
+  historical `0.2.1-rc.5` script used `lastPromptAt ?? Date.now()`, whereas in
+  the minified `rc.3+` `previous ?? { ... }` branch `previous?.updatedAt` is
+  always `undefined` and has been removed).
 
 Measured (0.2.1-rc.5, 2026-10-26): first paint of a deep-linked session
 7.16 s → 1.08–1.39 s while `session/list` still took 6–7 s.
 
 Reference diff: historical `conversation-first@0.2.1-rc.5.patch` against the
-**unminified** 0.2.1-rc.5 client. Since core 0.3.x the same file ships
-minified, so the live replayer is `apply-conversation-first-rc3.mjs`
-(5 idempotent exact-match edits, `--check` / `--revert` / `--dsh-root`);
-markers `A16 conversation-first` / `A17 conversation-first`. `--check` on
-core 0.3.0-rc.4 (2026-12-26): 5/5 PATCHED.
+**unminified** 0.2.1-rc.5 client (historical script `apply-conversation-first.mjs`
+is kept for `0.2.1-rc.5` reference only). Since core 0.3.x the same file ships
+minified, so the live replayer is `apply-conversation-first-rc3.mjs` (5
+exact-match edits, `--check` / `--revert` / `--dsh-root` / `--target`,
+atomic writes preserving mode/symlinks/dominant EOL, binary-safe revert
+refusing missing backups, exact-code check rejecting marker-only and legacy
+`A17d`, in-place upgrade preserving `.pristine-cf`); markers
+`A16 conversation-first` / `A17 conversation-first`. Covered offline by
+`tests/conversation-first-rc3.test.mjs`. Historical `--check` on core
+0.3.0-rc.4 (2026-12-26, pre-hardening): 5/5 PATCHED.

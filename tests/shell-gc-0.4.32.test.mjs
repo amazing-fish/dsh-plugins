@@ -123,13 +123,42 @@ function makeLegacy0432Fixture(pristine = makePristine0432Fixture()) {
 
 function applyUnified(source, patch) {
   let out = source;
-  for (const hunk of patch.split(/^@@.*@@.*$/m).slice(1)) {
-    const lines = hunk.split('\n').filter((l) => /^[ +\-]/.test(l));
-    const before = lines.filter((l) => l[0] !== '+').map((l) => l.slice(1)).join('\n') + '\n';
-    const after = lines.filter((l) => l[0] !== '-').map((l) => l.slice(1)).join('\n') + '\n';
-    assert.equal(out.split(before).length - 1, 1, 'reference diff hunk anchor');
+  let offset = 0;
+  const headerRe = /^@@ -(\d+),(\d+) \+(\d+),(\d+) @@.*$/;
+  const lines = patch.split('\n');
+  let i = 0;
+  while (i < lines.length && (lines[i].startsWith('--- ') || lines[i].startsWith('+++ '))) i++;
+  let hunks = 0;
+  while (i < lines.length) {
+    if (lines[i] === '' && i === lines.length - 1) break;
+    const match = headerRe.exec(lines[i]);
+    assert.ok(match, `invalid hunk header at line ${i + 1}: ${lines[i]}`);
+    const oldStart = Number(match[1]);
+    const oldCount = Number(match[2]);
+    const newStart = Number(match[3]);
+    const newCount = Number(match[4]);
+    assert.equal(newStart, oldStart + offset, `hunk ${hunks + 1} cumulative newStart mismatch`);
+    i++;
+    const beforeLines = [];
+    const afterLines = [];
+    while (i < lines.length && !lines[i].startsWith('@@ ')) {
+      if (lines[i] === '' && i === lines.length - 1) break;
+      const line = lines[i];
+      assert.match(line, /^[ +\-]/, `unexpected unprefixed diff line ${i + 1}: ${line}`);
+      if (line[0] !== '+') beforeLines.push(line.slice(1));
+      if (line[0] !== '-') afterLines.push(line.slice(1));
+      i++;
+    }
+    assert.equal(beforeLines.length, oldCount, `hunk ${hunks + 1} oldCount mismatch`);
+    assert.equal(afterLines.length, newCount, `hunk ${hunks + 1} newCount mismatch`);
+    offset += newCount - oldCount;
+    const before = beforeLines.join('\n') + '\n';
+    const after = afterLines.join('\n') + '\n';
+    assert.equal(out.split(before).length - 1, 1, `reference diff hunk ${hunks + 1} anchor`);
     out = out.replace(before, () => after);
+    hunks++;
   }
+  assert.ok(hunks > 0, 'patch must contain at least one hunk');
   return out;
 }
 
@@ -233,13 +262,38 @@ function runScript(args = [], env = process.env, script = SCRIPT) {
   return spawnSync(process.execPath, [script, ...args], { env, encoding: 'utf8' });
 }
 
-test('reference diff parity: shell-gc@0.4.32.patch matches patchSource byte-for-byte', () => {
+test('reference diff parity: shell-gc@0.4.32.patch passes git apply --check and matches patchSource byte-for-byte', () => {
   const pristine = makePristine0432Fixture();
   const patch = fs.readFileSync(PATCH_FILE, 'utf8');
   const fromPatch = applyUnified(pristine, patch);
   const fromScript = patchSource(pristine);
   assert.equal(fromScript.status, 'applied');
   assert.equal(fromPatch, fromScript.output);
+
+  // Build a padded file placing the 4 hunk contexts at declared line numbers (1173, 1199, 1249, 1280)
+  const hunks = patch.split(/^@@.*@@.*$/m).slice(1).map((h) =>
+    h.split('\n').filter((l) => /^[ \-]/.test(l)).map((l) => l.slice(1)),
+  );
+  const lines = new Array(1300).fill('// pad');
+  const starts = [1173, 1199, 1249, 1280];
+  for (let idx = 0; idx < starts.length; idx++) {
+    for (let j = 0; j < hunks[idx].length; j++) {
+      lines[starts[idx] - 1 + j] = hunks[idx][j];
+    }
+  }
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-b13-gitapply-'));
+  try {
+    const filePath = path.join(tmpDir, '@linxin666/dsh-win-bash/lib/index.js');
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(filePath, lines.join('\n') + '\n', 'utf8');
+    const check = spawnSync('git', ['apply', '--check', '-p1', PATCH_FILE], {
+      cwd: tmpDir,
+      encoding: 'utf8',
+    });
+    assert.equal(check.status, 0, `git apply --check failed: ${check.stderr}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });
 
 test('old-fails / new-passes: pre-ensure lease, sweepIdle async recheck, gcUncertain, and IDLE_MS validation', async () => {
@@ -304,25 +358,37 @@ test('old-fails / new-passes: pre-ensure lease, sweepIdle async recheck, gcUncer
     const sa = Object.assign(h.shell(), { name: 'sA' });
     const sb = Object.assign(h.shell(), { name: 'sB' });
     const wait = deferred();
+    const bEnsure = deferred();
     h.setNow(40 * 60000);
     h.r.shells.set(a, sa);
     h.r.shells.set(b, sb);
     h.setTerminate((s) => (s === sa ? wait.promise : undefined));
     const p = h.r.sweepIdle({});
     await tick();
+    let pB;
     if (src === patched) {
-      h.r.activeRuns = new Map([[b, 1]]);
+      // Exercises lazy this.activeRuns initialization + sweepIdle recheck together
+      h.r.ensure = () => bEnsure.promise;
+      pB = h.r.runSerialized(b, {}, '.', 'cmd', { timeoutMs: 10000 });
     } else {
       sb.activeRuns = 1;
     }
     wait.resolve();
     await p;
     assert.deepEqual(h.killed.map((s) => s.name), expectedNames);
-    if (src === patched) assert.equal(h.r.shells.get(b), sb);
+    if (src === patched) {
+      assert.equal(h.r.shells.get(b), sb);
+      sb.ready = true;
+      bEnsure.resolve(sb);
+      await tick();
+      await h.pump();
+      await pB;
+      assert.equal(h.r.activeRuns.size, 0);
+    }
   }
 
   // 3) Read/write error before frame.outcome marks gcUncertain (sticky until exited);
-  //    post-outcome complete() error does NOT mark gcUncertain.
+  //    post-outcome complete() error and shell.exited branch do NOT mark gcUncertain.
   for (const [src, expectedKillsWhileLive] of [[legacy, 1], [patched, 0]]) {
     const h = harness(src);
     const o = {};
@@ -358,6 +424,32 @@ test('old-fails / new-passes: pre-ensure lease, sweepIdle async recheck, gcUncer
     const h = harness(patched);
     const o = {};
     const s = h.shell();
+    s.handle.stdin.write = () => {
+      throw new Error('write failed');
+    };
+    h.r.shells.set(o, s);
+    h.r.ensure = async () => s;
+    await assert.rejects(h.r.runSerialized(o, {}, '.', 'x', { timeoutMs: 1000 }), /write failed/);
+    assert.equal(s.gcUncertain, true);
+    assert.equal(h.r.activeRuns.size, 0);
+  }
+
+  {
+    const h = harness(patched);
+    const o = {};
+    const s = h.shell();
+    s.exited = true;
+    h.r.shells.set(o, s);
+    h.r.ensure = async () => s;
+    await assert.rejects(h.r.runSerialized(o, {}, '.', 'x', { timeoutMs: 1000 }), /exited/);
+    assert.equal(s.gcUncertain, undefined);
+    assert.equal(h.r.activeRuns.size, 0);
+  }
+
+  {
+    const h = harness(patched);
+    const o = {};
+    const s = h.shell();
     s.ready = true;
     h.r.shells.set(o, s);
     h.r.ensure = async () => s;
@@ -378,7 +470,7 @@ test('old-fails / new-passes: pre-ensure lease, sweepIdle async recheck, gcUncer
     await hOld.r.sweepIdle({});
     assert.equal(hOld.killed.length, 1);
   }
-  for (const badVal of ['-1', '0', 'NaN', 'Infinity', '']) {
+  for (const badVal of ['-1', '0', 'NaN', 'Infinity', '-Infinity', 'abc', '  ', '']) {
     const hNew = harness(patched, { DSH_WIN_BASH_IDLE_MS: badVal });
     const o = {};
     hNew.r.shells.set(o, hNew.shell());
@@ -389,10 +481,62 @@ test('old-fails / new-passes: pre-ensure lease, sweepIdle async recheck, gcUncer
     await hNew.r.sweepIdle({});
     assert.equal(hNew.killed.length, 1, `fallback 1800000ms still reclaims idle shell for ${JSON.stringify(badVal)}`);
   }
+
+  // 5) Non-finite lastUsedAt or clock NaN must never kill a live shell
+  for (const badTs of [NaN, -Infinity, Infinity]) {
+    const h = harness(patched);
+    const o = {};
+    const s = h.shell();
+    s.lastUsedAt = badTs;
+    h.r.shells.set(o, s);
+    h.setNow(40 * 60000);
+    await h.r.sweepIdle({});
+    assert.equal(h.killed.length, 0, `non-finite lastUsedAt=${badTs} must be spared`);
+  }
+  {
+    const h = harness(patched);
+    const o = {};
+    h.r.shells.set(o, h.shell());
+    h.setNow(NaN);
+    await h.r.sweepIdle({});
+    assert.equal(h.killed.length, 0, 'NaN clock must not kill live shell');
+  }
+
+  // 6) terminate() failure inside sweepIdle warns and still sweeps remaining idle shells
+  {
+    const warnings = [];
+    const h = harness(patched);
+    h.r.ctx = { logger: { warn: (m) => warnings.push(m) } };
+    const a = {};
+    const b = {};
+    const sa = h.shell();
+    const sb = h.shell();
+    h.r.shells.set(a, sa);
+    h.r.shells.set(b, sb);
+    h.setTerminate((s) => {
+      if (s === sa) throw new Error('boom');
+    });
+    h.setNow(40 * 60000);
+    await h.r.sweepIdle({});
+    assert.equal(h.killed.length, 2);
+    assert.equal(h.r.shells.size, 0);
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0], /boom/);
+  }
 });
 
-test('runtime semantics: idle/exited reclaim, keep/recent, timeout/abort/ensure-failure leases, overlap, replaced finalizer', async () => {
+test('runtime semantics: real ensure record, idle/exited reclaim, keep/recent, timeout/abort/ensure-failure leases, overlap, replaced finalizer', async () => {
   const patched = patchSource(makePristine0432Fixture()).output;
+
+  // Real ensure() exercises B13-record initialization (lastUsedAt: this.now())
+  {
+    const h = harness(patched);
+    h.setNow(424242);
+    const o = {};
+    const created = await h.r.ensure(o, {}, '.', undefined);
+    assert.equal(created.lastUsedAt, 424242);
+    assert.equal(h.r.shells.get(o), created);
+  }
 
   // Idle/exited reclaimed; keep and recent kept
   {
@@ -452,7 +596,7 @@ test('runtime semantics: idle/exited reclaim, keep/recent, timeout/abort/ensure-
     assert.equal(h.r.activeRuns.size, 0);
   }
 
-  // Serialized run() calls and overlapping runSerialized() retain lease until all settle
+  // Overlapping runSerialized() calls retain lease until all settle
   {
     const h = harness(patched);
     const o = {};
@@ -709,7 +853,7 @@ test('strict --check, CLI guards, invalid UTF-8, BOM, CRLF/mixed EOL, symlink/mo
     assert.equal(crlfOut.replace(/\r\n/g, '').includes('\n'), false);
     assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
 
-    // Mixed EOL leaves unrelated lines untouched
+    // Mixed EOL leaves unrelated lines untouched, and per-hunk mixed EOL (1 CRLF + 3 LF) preserves each hunk's EOL
     fs.rmSync(iso.pristine, { force: true });
     const mixed = pristine + '// unrelated-crlf\r\n// unrelated-lf\n';
     fs.writeFileSync(iso.target, mixed, 'utf8');
@@ -718,18 +862,27 @@ test('strict --check, CLI guards, invalid UTF-8, BOM, CRLF/mixed EOL, symlink/mo
     assert.ok(mixedOut.endsWith('// unrelated-crlf\r\n// unrelated-lf\n'));
     assert.equal(mixedOut.split('\r\n').length - 1, 1);
 
-    // Symlink target + explicit 0640 mode preservation + symlink script invocation
+    fs.rmSync(iso.pristine, { force: true });
+    const perHunkMixed = pristine.replace(EDITS[0].from, () => EDITS[0].from.replace(/\n/g, '\r\n'));
+    fs.writeFileSync(iso.target, perHunkMixed, 'utf8');
+    assert.equal(runScript(['--target', iso.target], iso.env).status, 0);
+    const perHunkOut = fs.readFileSync(iso.target, 'utf8');
+    assert.ok(perHunkOut.includes(EDITS[0].to.replace(/\n/g, '\r\n')));
+    assert.ok(perHunkOut.includes(EDITS[1].to));
+    assert.equal(runScript(['--check', '--target', iso.target], iso.env).status, 0);
+
+    // Symlink target + explicit 0660 mode preservation (overrides default 0022 umask) + symlink script invocation
     const realFile = path.join(iso.tmp, 'real-index.js');
     const linkFile = path.join(iso.tmp, 'link-index.js');
     const scriptLink = path.join(iso.tmp, 'apply-b13-link.mjs');
     fs.writeFileSync(realFile, pristine, 'utf8');
-    fs.chmodSync(realFile, 0o640);
+    fs.chmodSync(realFile, 0o660);
     fs.symlinkSync(realFile, linkFile);
     fs.symlinkSync(SCRIPT, scriptLink);
     const appLink = runScript(['--target', linkFile], iso.env, scriptLink);
     assert.equal(appLink.status, 0, appLink.stderr);
     assert.equal(fs.lstatSync(linkFile).isSymbolicLink(), true);
-    assert.equal(fs.statSync(realFile).mode & 0o777, 0o640);
+    assert.equal(fs.statSync(realFile).mode & 0o777, 0o660);
     assert.equal(runScript(['--check', '--target', realFile], iso.env, scriptLink).status, 0);
 
     // Directory and symlink .pristine-shell-gc backups rejected on --revert and pristine apply
@@ -748,6 +901,15 @@ test('strict --check, CLI guards, invalid UTF-8, BOM, CRLF/mixed EOL, symlink/mo
     assert.match(runScript(['--revert', '--target', symTarget], iso.env).stderr, /not a regular file/);
     assert.equal(runScript(['--target', symTarget], iso.env).status, 1);
     assert.equal(fs.readFileSync(symTarget, 'utf8'), pristine);
+
+    // Legacy upgrade with non-regular backup path warns with bak.error and leaves it untouched
+    fs.writeFileSync(symTarget, legacy, 'utf8');
+    const upSym = runScript(['--target', symTarget], iso.env);
+    assert.equal(upSym.status, 0, upSym.stderr);
+    assert.match(upSym.stdout, /UPGRADED/);
+    assert.match(upSym.stderr, /not a regular file/);
+    assert.equal(fs.lstatSync(symTarget + '.pristine-shell-gc').isSymbolicLink(), true);
+    assert.equal(fs.readFileSync(symDest, 'utf8'), '/* DO_NOT_TOUCH */\n');
   } finally {
     iso.cleanup();
   }

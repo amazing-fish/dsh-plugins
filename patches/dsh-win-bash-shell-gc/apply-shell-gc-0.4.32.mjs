@@ -168,7 +168,6 @@ export const EDITS = [
       '\t\t\t\tcommandFinished = true;',
       '\t\t\t\tconst result = complete(frame.outcome, stdout, stderr, budget);',
       '\t\t\t\tresume();',
-      '\t\t\t\tif (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();',
       '\t\t\t\treturn result;',
       '\t\t\t}',
     ].join('\n'),
@@ -228,14 +227,18 @@ export const EDITS = [
       '\t\tconst idleMs = Number.isFinite(configured) && configured > 0 ? configured : 1800000;',
       '\t\tlet reclaimed = 0;',
       '\t\tfor (const [owner, shell] of [...this.shells]) {',
-      '\t\t\tif (owner === keep || this.activeRuns?.has(owner) || this.shells.get(owner) !== shell) continue;',
+      '\t\t\tif (owner === keep || (this.activeRuns?.get(owner) ?? 0) > 0 || this.shells.get(owner) !== shell) continue;',
       '\t\t\tif (shell.gcUncertain && !shell.exited) continue;',
       '\t\t\tconst last = shell.lastUsedAt;',
-      '\t\t\tif (!shell.exited && (typeof last !== "number" || this.now() - last < idleMs)) continue;',
+      '\t\t\tif (!shell.exited && (!Number.isFinite(last) || !(this.now() - last >= idleMs))) continue;',
       '\t\t\t/* Deletion is synchronous with the eligibility check. Never delete a replaced or newly active record. */',
       '\t\t\tthis.shells.delete(owner);',
-      '\t\t\tawait terminate(shell, "idle reclamation");',
-      '\t\t\treclaimed++;',
+      '\t\t\ttry {',
+      '\t\t\t\tawait terminate(shell, "idle reclamation");',
+      '\t\t\t\treclaimed++;',
+      '\t\t\t} catch (err) {',
+      '\t\t\t\tthis.ctx?.logger?.warn?.(`win-bash: idle reclamation terminate failed: ${err?.message ?? err}`);',
+      '\t\t\t}',
       '\t\t}',
       '\t\tif (reclaimed > 0) this.ctx?.logger?.debug?.(`win-bash: reclaimed ${reclaimed} idle shell(s)`);',
       '\t}',
@@ -479,6 +482,34 @@ function atomicWriteFileSync(filePath, content, mode) {
   }
 }
 
+function createExclusiveFileSync(filePath, content, mode) {
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  let created = false;
+  let fd;
+  try {
+    fd = fs.openSync(filePath, flags, mode ?? 0o666);
+    created = true;
+    try {
+      fs.writeFileSync(fd, buf);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (mode !== undefined) {
+      fs.chmodSync(filePath, mode);
+    }
+  } catch (err) {
+    if (created) {
+      try {
+        fs.unlinkSync(filePath);
+      } catch {
+        // ignore cleanup failure after primary write error
+      }
+    }
+    throw err;
+  }
+}
+
 function resolveTargetFile(targetPath) {
   if (!fs.existsSync(targetPath)) {
     return { error: 'ERROR: target not found -> ' + targetPath };
@@ -565,7 +596,7 @@ function main(argv = process.argv.slice(2)) {
       return 1;
     }
     if (!bak.exists) {
-      atomicWriteFileSync(pristine, rawBuf, mode);
+      createExclusiveFileSync(pristine, rawBuf, mode);
       backupNote = 'pristine -> ' + pristine;
     } else {
       if (!fs.readFileSync(pristine).equals(rawBuf)) {

@@ -1,6 +1,6 @@
 --- a/@linxin666/dsh-win-bash/lib/index.js
 +++ b/@linxin666/dsh-win-bash/lib/index.js
-@@ -1173,6 +1173,11 @@
+@@ -1173,6 +1173,12 @@
  	}
  	async runSerialized(owner, runtime, cwd, command, budget) {
 -		const shell = await this.ensure(owner, runtime, cwd, budget.signal);
@@ -14,16 +14,15 @@
  		const marker = markerFor(randomUUID());
  		const stdout = new StreamTail("stdout", shell.cursor.stdout);
  		const stderr = new StreamTail("stderr", shell.cursor.stderr);
-@@ -1199,6 +1204,8 @@
+@@ -1199,6 +1205,7 @@
  			if (frame.outcome !== void 0) {
 +				commandFinished = true;
  				const result = complete(frame.outcome, stdout, stderr, budget);
  				resume();
-+				if (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
  				return result;
  			}
  			if (shell.exited) {
-@@ -1249,8 +1256,42 @@
+@@ -1249,8 +1256,46 @@
  				setTimeout(resolve, POLL_INTERVAL_MS);
  			});
  		}
@@ -50,14 +49,18 @@
 +		const idleMs = Number.isFinite(configured) && configured > 0 ? configured : 1800000;
 +		let reclaimed = 0;
 +		for (const [owner, shell] of [...this.shells]) {
-+			if (owner === keep || this.activeRuns?.has(owner) || this.shells.get(owner) !== shell) continue;
++			if (owner === keep || (this.activeRuns?.get(owner) ?? 0) > 0 || this.shells.get(owner) !== shell) continue;
 +			if (shell.gcUncertain && !shell.exited) continue;
 +			const last = shell.lastUsedAt;
-+			if (!shell.exited && (typeof last !== "number" || this.now() - last < idleMs)) continue;
++			if (!shell.exited && (!Number.isFinite(last) || !(this.now() - last >= idleMs))) continue;
 +			/* Deletion is synchronous with the eligibility check. Never delete a replaced or newly active record. */
 +			this.shells.delete(owner);
-+			await terminate(shell, "idle reclamation");
-+			reclaimed++;
++			try {
++				await terminate(shell, "idle reclamation");
++				reclaimed++;
++			} catch (err) {
++				this.ctx?.logger?.warn?.(`win-bash: idle reclamation terminate failed: ${err?.message ?? err}`);
++			}
 +		}
 +		if (reclaimed > 0) this.ctx?.logger?.debug?.(`win-bash: reclaimed ${reclaimed} idle shell(s)`);
  	}
@@ -66,7 +69,7 @@
  		const existing = this.shells.get(owner);
  		if (existing !== void 0 && !existing.exited) return existing;
  		if (existing !== void 0) this.shells.delete(owner);
-@@ -1280,7 +1321,9 @@
+@@ -1280,7 +1325,9 @@
  				stdout: 0,
  				stderr: 0
  			},

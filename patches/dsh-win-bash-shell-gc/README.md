@@ -48,10 +48,12 @@ What it does in the 0.4.32 source (true v2 semantics restored):
   exited shells are reclaimed on demand, skipping the caller's own shell;
 - `async sweepIdle(keep)`: validates `DSH_WIN_BASH_IDLE_MS` as a finite positive
   number (falling back to 1800000 ms on `-1`, `0`, `NaN`, `Infinity`, or empty
-  string), checks owner/lease/identity/`gcUncertain`/idle synchronously right
-  before deleting each entry and awaiting `terminate(shell, "idle reclamation")`,
-  eliminating the earlier two-pass TOCTOU window where replacement or newly
-  active shells could be killed.
+  string), skips non-finite `lastUsedAt` or clock `NaN`, checks
+  owner/lease (`get > 0`)/identity/`gcUncertain`/idle synchronously right before
+  deleting each entry and awaiting `terminate(shell, "idle reclamation")` inside
+  `try/catch` (so one failed teardown logs a warning without aborting the sweep
+  or caller `ensure()`), eliminating the earlier two-pass TOCTOU window where
+  replacement or newly active shells could be killed.
 
 ```powershell
 node apply-shell-gc-0.4.32.mjs --check [--target <file>]  # read-only; exact code + CONFLICT/LEGACY check
@@ -70,9 +72,9 @@ CLI and filesystem safety guarantees:
 - checks all 4 hunks simultaneously for `PATCHED` / `LEGACY` / `PENDING` /
   `CONFLICT` / `MARKER_ONLY` / `MISSING` / `AMBIGUOUS*(n)` and supports in-place
   upgrade from the earlier 0.4.32 patch without overwriting `.pristine-shell-gc`;
-- creates `.pristine-shell-gc` only on fully pristine `4/4 PENDING` targets,
-  validating regular-file backup paths with `lstatSync` (rejecting symlinks,
-  directories, and special files);
+- creates `.pristine-shell-gc` exclusively (`O_CREAT | O_EXCL`) only on fully
+  pristine `4/4 PENDING` targets, validating regular-file backup paths with
+  `lstatSync` (rejecting symlinks, directories, and special files);
 - writes via same-directory `openSync(O_EXCL)` random temp file + `renameSync`
   (both apply and `--revert`), automatically breaking pnpm NTFS/POSIX hardlinks
   so linked store cache copies are not mutated further (and logging an `INFO:`

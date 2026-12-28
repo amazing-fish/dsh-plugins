@@ -28,3 +28,8 @@ partial, marker-only, drifted, and fully installed states.
 `node --test tests/dsml-text-leak-guard.test.mjs`. It verifies A18/A18b flat failure
 output, strict `--check`/upgrade/`--revert`/CRLF handling, detector/sanitizer boundaries,
 and compatibility regressions against existing A19/A20/A21 scripts in isolated temp dirs.
+
+`tests/conversation-first-rc3.test.mjs` also runs fully offline (no external tarballs):
+`node --test tests/conversation-first-rc3.test.mjs`. It covers the live minified
+`apply-conversation-first-rc3.mjs` script (runtime behavior, strict exact-code `--check`,
+binary-safe `--revert`, legacy `A17d` upgrade, CRLF, mode/symlink preservation).

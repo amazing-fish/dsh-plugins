@@ -1,282 +1,612 @@
 #!/usr/bin/env node
-// apply-win-bash-shell-gc.mjs — 修复 @linxin666/dsh-win-bash「子代理 shell 永不释放」+ 闲置回收
-//
-// 背景（2026-11-13 实测）：
-//   ShellRegistry 以 **agent 对象**为 key 建 shell，释放只挂在 `agent/disposed` 一个事件上。
-//   而 core 的 agent/disposed 语义是「**calling fiber 被 dispose** 时发出」，子代理跑完只会
-//   产生 stopReason，agent 对象不销毁 → shell 永挂。
-//   实证：19 个 runner 起始时刻与子代理会话一一对应，最老 27.8h，合计 ~522 MB。
-//
-// 版本谱系：
-//   0.4.8  —— 首版移植（2026-11-13，锚点 4/4 命中）
-//   0.4.18 —— 上游加了 shell 私有 `temp` 字段（#1995 TEMP 目录回收），A1 锚点需带上 temp；
-//             仍**没有**闲置回收（sweepIdle/lastUsedAt/IDLE_MS 全 0 命中），故本补丁不退役。
-//   0.4.19 —— 锚点 4/4 原样命中，零移植。
-//   0.4.22 —— 重打（6 锚点命中，租约单测 PASS）。
-//   0.4.32 —— 上游把 run() 拆成 run + runSerialized（串行队列在 run，执行体在
-//             runSerialized）；sweepIdle 插入点随之改为 runSerialized 方法结尾。
-//             A1/A2/A4/A5 及 FIN 锚点改版适配 0.4.32（见下）；旧脚本报
-//             `anchor "sweepIdle(lease-aware)" matched 0 times`。
-//
-// v1 -> v2（2026-11-14，本文件即 v2）：
-//   v1 只看「上一条命令完成时间」。若命令跑得比 DSH_WIN_BASH_IDLE_MS 还久，另一个 owner 的
-//   ensure() 触发 sweep 就会把**仍在执行**的 shell 当闲置回收 → 误杀在跑的命令。
-//   v2 增加**执行租约**：run() 在首个 await 之前取租约（activeRuns++），finally 释放；
-//   sweepIdle 跳过 activeRuns>0 的 shell；且每次异步终止后复查 shell 身份与租约，避免
-//   已替换的 shell 记录被旧引用改回 lastUsedAt。
-//
-// 用法：
-//   node apply-win-bash-shell-gc.mjs            # 应用（幂等：已含补丁则跳过）
-//   node apply-win-bash-shell-gc.mjs --check    # 只检查，不写入
-//   node apply-win-bash-shell-gc.mjs --revert   # 还原（需同目录 .pristine-shell-gc 备份）
-'use strict';
-import fs from 'fs';
-import path from 'path';
-import os from 'os';
+/**
+ * apply-shell-gc-0.4.32.mjs — @linxin666/dsh-win-bash@0.4.32 闲置 shell 回收（B13 真 v2）
+ *
+ * 背景（Issue #18 / B13）：
+ *   ShellRegistry 按 agent 对象建持久 bash shell，上游仅挂 agent/disposed 与卸载清理，
+ *   子代理正常结束不会销毁 agent 对象，shell 会长期驻留（实测 19 组 / 522 MB / 最老 27.8 h）。
+ *
+ * 本版修复（基于真 v2 设计迁回 0.4.32 pooled-runtime 形状）：
+ *   1) 租约提前至 await this.ensure(...) 之前（使用惰性 this.activeRuns Map，避免未核验的
+ *      类字段初始化锚点），确保等待 ensure 期间不会被其他 owner 的 sweepIdle 误杀。
+ *   2) sweepIdle(keep) 同步逐个核对身份/租约/gcUncertain/闲置时长并在 await terminate 前删除
+ *      映射，消除「先收集 victims 再循环 delete + await terminate」的 TOCTOU 误杀窗口。
+ *   3) runSerialized() 在 frame.outcome !== void 0 后立即置 commandFinished = true；若此前
+ *      I/O 失败且 shell 未退出，置粘性 shell.gcUncertain = true 避免误杀未知态在跑命令。
+ *   4) DSH_WIN_BASH_IDLE_MS 仅接受有限正数，否则回退 1800000 ms（30 分钟），防 -1/0/NaN 误杀。
+ *   5) 严格结构化 --check：同时统计 to/legacyTo/from（兼容 LF/CRLF），拦截 marker-only 假绿、
+ *      CONFLICT 并存、AMBIGUOUS*(n) 与旧版 0.4.32（支持原地升级且不覆盖 .pristine-shell-gc）。
+ *   6) CLI 与文件安全：支持 --target <file>（互斥参数/重复/缺参/未知/目录 fail-closed），
+ *      严格 UTF-8 解码且保留 BOM，不改写无关行尾，lstatSync 拒绝非常规备份路径，仅在 4/4 PENDING
+ *      时创建备份；采用 openSync(O_EXCL) + renameSync 原子替换，自动断开 pnpm 硬链接防止污染缓存。
+ *
+ * 用法：
+ *   node apply-shell-gc-0.4.32.mjs [--target <file>]
+ *   node apply-shell-gc-0.4.32.mjs --check [--target <file>]
+ *   node apply-shell-gc-0.4.32.mjs --revert [--target <file>]
+ */
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const TARGET = path.join(
-  os.homedir(),
-  '.dsh', 'profiles', 'web', 'node_modules',
-  '@linxin666', 'dsh-win-bash', 'lib', 'index.js'
-);
-const MARK = 'DSH_WIN_BASH_IDLE_MS';
-const PRISTINE = TARGET + '.pristine-shell-gc';
+const LEGACY_SWEEP_0432 = `\t/**
+\t * Reclaim shells no command has used for DSH_WIN_BASH_IDLE_MS (default 30 min).
+\t *
+\t * The registry keys shells by the calling agent and releases them only on
+\t * \`agent/disposed\`, which Cordis emits when the owning FIBER is disposed —
+\t * a subagent that simply finishes never triggers it, so its shell outlives the
+\t * work for hours (measured: 19 shells / 522 MB, oldest 27.8 h; upstream 0.4.19
+\t * still ships no idle reclamation). Sweeping on ensure() bounds that leak without
+\t * changing ownership semantics: the calling owner's shell is never touched, and
+\t * a reclaimed shell costs one bash restart the next time its session needs it.
+\t *
+\t * B13 active-run lease v2: a shell with an in-flight command (activeRuns > 0) is
+\t * never a victim. Idleness is measured from the last completed command, so a
+\t * command that outlives DSH_WIN_BASH_IDLE_MS would otherwise be killed mid-run by
+\t * another owner's sweep.
+\t *
+\t * @param keep - the owner whose shell must survive this sweep.
+\t */
+\tasync sweepIdle(keep) {
+\t\tif (this.shells.size === 0) return;
+\t\tconst idleMs = Number(process.env.DSH_WIN_BASH_IDLE_MS || 1800000) || 1800000;
+\t\tconst now = this.now();
+\t\tconst victims = [];
+\t\tfor (const [owner, shell] of [...this.shells]) {
+\t\t\tif (owner === keep) continue;
+\t\t\tif (shell.exited) { victims.push(owner); continue; }
+\t\t\tif (typeof shell.activeRuns === "number" && shell.activeRuns > 0) continue;
+\t\t\tconst last = typeof shell.lastUsedAt === "number" ? shell.lastUsedAt : now;
+\t\t\tif (now - last >= idleMs) victims.push(owner);
+\t\t}
+\t\tif (victims.length === 0) return;
+\t\tfor (const owner of victims) {
+\t\t\tconst shell = this.shells.get(owner);
+\t\t\tthis.shells.delete(owner);
+\t\t\tif (shell !== void 0) await terminate(shell, "idle reclamation");
+\t\t}
+\t\tthis.ctx?.logger?.debug?.(\`win-bash: reclaimed \${victims.length} idle shell(s)\`);
+\t}`;
 
-const args = process.argv.slice(2);
-const checkOnly = args.includes('--check');
-const revert = args.includes('--revert');
-
-if (!fs.existsSync(TARGET)) {
-  console.error('ERROR: target not found -> ' + TARGET);
-  process.exit(1);
-}
-
-if (revert) {
-  if (!fs.existsSync(PRISTINE)) {
-    console.error('ERROR: no pristine backup at ' + PRISTINE);
-    process.exit(1);
-  }
-  fs.copyFileSync(PRISTINE, TARGET);
-  console.log('REVERTED from ' + PRISTINE);
-  process.exit(0);
-}
-
-let src = fs.readFileSync(TARGET, 'utf8');
-
-const VMARK = [
-  'B13 active-run lease v2',
-  'Recheck identity and active leases after every asynchronous termination',
+export const EDITS = [
+  {
+    id: 'B13-record',
+    marker: 'B13 active-run lease v2',
+    from: [
+      '\t\tconst shell = {',
+      '\t\t\thandle,',
+      '\t\t\ttemp,',
+      '\t\t\texited: false,',
+      '\t\t\tcursor: {',
+      '\t\t\t\tstdout: 0,',
+      '\t\t\t\tstderr: 0',
+      '\t\t\t},',
+      '\t\t\texitCode: null',
+      '\t\t};',
+    ].join('\n'),
+    legacyTo: [
+      '\t\tconst shell = {',
+      '\t\t\thandle,',
+      '\t\t\ttemp,',
+      '\t\t\texited: false,',
+      '\t\t\tcursor: {',
+      '\t\t\t\tstdout: 0,',
+      '\t\t\t\tstderr: 0',
+      '\t\t\t},',
+      '\t\t\texitCode: null,',
+      '\t\t\tlastUsedAt: this.now(),',
+      '\t\t\t/* B13 active-run lease v2: in-flight command count */',
+      '\t\t\tactiveRuns: 0',
+      '\t\t};',
+    ].join('\n'),
+    to: [
+      '\t\tconst shell = {',
+      '\t\t\thandle,',
+      '\t\t\ttemp,',
+      '\t\t\texited: false,',
+      '\t\t\tcursor: {',
+      '\t\t\t\tstdout: 0,',
+      '\t\t\t\tstderr: 0',
+      '\t\t\t},',
+      '\t\t\texitCode: null,',
+      '\t\t\t/* B13 active-run lease v2: initial activity timestamp */',
+      '\t\t\tlastUsedAt: this.now()',
+      '\t\t};',
+    ].join('\n'),
+  },
+  {
+    id: 'B13-run-entry',
+    marker: 'B13 active-run lease v2',
+    from: [
+      '\tasync runSerialized(owner, runtime, cwd, command, budget) {',
+      '\t\tconst shell = await this.ensure(owner, runtime, cwd, budget.signal);',
+      '\t\tconst marker = markerFor(randomUUID());',
+    ].join('\n'),
+    legacyTo: [
+      '\tasync runSerialized(owner, runtime, cwd, command, budget) {',
+      '\t\tconst shell = await this.ensure(owner, runtime, cwd, budget.signal);',
+      '\t\t/* B13 active-run lease v2: held for the whole command, released in the finally below */',
+      '\t\tshell.activeRuns = (typeof shell.activeRuns === "number" ? shell.activeRuns : 0) + 1;',
+      '\t\ttry {',
+      '\t\tconst marker = markerFor(randomUUID());',
+    ].join('\n'),
+    to: [
+      '\tasync runSerialized(owner, runtime, cwd, command, budget) {',
+      '\t\t/* B13 active-run lease v2 (0.4.32): acquire before ensure() can yield to another owner */',
+      '\t\tconst activeRuns = this.activeRuns ?? (this.activeRuns = new Map());',
+      '\t\tactiveRuns.set(owner, (activeRuns.get(owner) ?? 0) + 1);',
+      '\t\tlet shell;',
+      '\t\tlet commandFinished = false;',
+      '\t\ttry {',
+      '\t\tshell = await this.ensure(owner, runtime, cwd, budget.signal);',
+      '\t\tconst marker = markerFor(randomUUID());',
+    ].join('\n'),
+  },
+  {
+    id: 'B13-outcome',
+    marker: 'commandFinished = true',
+    from: [
+      '\t\t\tif (frame.outcome !== void 0) {',
+      '\t\t\t\tconst result = complete(frame.outcome, stdout, stderr, budget);',
+      '\t\t\t\tresume();',
+      '\t\t\t\treturn result;',
+      '\t\t\t}',
+    ].join('\n'),
+    legacyTo: [
+      '\t\t\tif (frame.outcome !== void 0) {',
+      '\t\t\t\tconst result = complete(frame.outcome, stdout, stderr, budget);',
+      '\t\t\t\tresume();',
+      '\t\t\t\t/* Recheck identity and active leases after every asynchronous termination */',
+      '\t\t\t\tif (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();',
+      '\t\t\t\treturn result;',
+      '\t\t\t}',
+    ].join('\n'),
+    to: [
+      '\t\t\tif (frame.outcome !== void 0) {',
+      '\t\t\t\tcommandFinished = true;',
+      '\t\t\t\tconst result = complete(frame.outcome, stdout, stderr, budget);',
+      '\t\t\t\tresume();',
+      '\t\t\t\tif (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();',
+      '\t\t\t\treturn result;',
+      '\t\t\t}',
+    ].join('\n'),
+  },
+  {
+    id: 'B13-finally-sweep-ensure',
+    marker: 'DSH_WIN_BASH_IDLE_MS',
+    from: [
+      '\t\t\t\tsetTimeout(resolve, POLL_INTERVAL_MS);',
+      '\t\t\t});',
+      '\t\t}',
+      '\t}',
+      '\tasync ensure(owner, runtime, cwd, signal) {',
+      '\t\tconst existing = this.shells.get(owner);',
+    ].join('\n'),
+    legacyTo: [
+      '\t\t\t\tsetTimeout(resolve, POLL_INTERVAL_MS);',
+      '\t\t\t});',
+      '\t\t}',
+      '\t\t} finally {',
+      '\t\t\t/* B13 active-run lease v2: release the lease on every exit path, and only',
+      '\t\t\t * write lastUsedAt back if this shell record is still the owner\'s current one',
+      '\t\t\t * (a reclaimed or replaced shell must not be resurrected by a stale reference). */',
+      '\t\t\tif (typeof shell.activeRuns === "number" && shell.activeRuns > 0) shell.activeRuns -= 1;',
+      '\t\t\tif (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();',
+      '\t\t}',
+      '\t}',
+      LEGACY_SWEEP_0432,
+      '\tasync ensure(owner, runtime, cwd, signal) {',
+      '\t\tawait this.sweepIdle(owner);',
+      '\t\tconst existing = this.shells.get(owner);',
+    ].join('\n'),
+    to: [
+      '\t\t\t\tsetTimeout(resolve, POLL_INTERVAL_MS);',
+      '\t\t\t});',
+      '\t\t}',
+      '\t\t} catch (error) {',
+      '\t\t\t/* B13 active-run lease v2: failed I/O does not prove the command stopped */',
+      '\t\t\tif (shell !== void 0 && this.shells.get(owner) === shell && !commandFinished && !shell.exited) shell.gcUncertain = true;',
+      '\t\t\tthrow error;',
+      '\t\t} finally {',
+      '\t\t\tconst remaining = (activeRuns.get(owner) ?? 1) - 1;',
+      '\t\t\tif (remaining > 0) activeRuns.set(owner, remaining);',
+      '\t\t\telse activeRuns.delete(owner);',
+      '\t\t\t/* B13 active-run lease v2: release lease and refresh only if still owner\'s current shell */',
+      '\t\t\tif (shell !== void 0 && this.shells.get(owner) === shell) shell.lastUsedAt = this.now();',
+      '\t\t}',
+      '\t}',
+      '\t/**',
+      '\t * Reclaim shells no command has used for DSH_WIN_BASH_IDLE_MS (default 30 min).',
+      '\t * B13 active-run lease v2 (0.4.32): Recheck identity and active leases after every asynchronous termination.',
+      '\t * @param keep - the owner whose shell must survive this sweep.',
+      '\t */',
+      '\tasync sweepIdle(keep) {',
+      '\t\tif (this.shells.size === 0) return;',
+      '\t\tconst configured = Number(process.env.DSH_WIN_BASH_IDLE_MS ?? 1800000);',
+      '\t\tconst idleMs = Number.isFinite(configured) && configured > 0 ? configured : 1800000;',
+      '\t\tlet reclaimed = 0;',
+      '\t\tfor (const [owner, shell] of [...this.shells]) {',
+      '\t\t\tif (owner === keep || this.activeRuns?.has(owner) || this.shells.get(owner) !== shell) continue;',
+      '\t\t\tif (shell.gcUncertain && !shell.exited) continue;',
+      '\t\t\tconst last = shell.lastUsedAt;',
+      '\t\t\tif (!shell.exited && (typeof last !== "number" || this.now() - last < idleMs)) continue;',
+      '\t\t\t/* Deletion is synchronous with the eligibility check. Never delete a replaced or newly active record. */',
+      '\t\t\tthis.shells.delete(owner);',
+      '\t\t\tawait terminate(shell, "idle reclamation");',
+      '\t\t\treclaimed++;',
+      '\t\t}',
+      '\t\tif (reclaimed > 0) this.ctx?.logger?.debug?.(`win-bash: reclaimed ${reclaimed} idle shell(s)`);',
+      '\t}',
+      '\tasync ensure(owner, runtime, cwd, signal) {',
+      '\t\tawait this.sweepIdle(owner);',
+      '\t\tconst existing = this.shells.get(owner);',
+    ].join('\n'),
+  },
 ];
-const vPresent = VMARK.map((m) => src.includes(m));
 
-if (checkOnly) {
-  const base = src.includes(MARK);
-  for (const [i, m] of VMARK.entries()) console.log('  ' + (vPresent[i] ? 'OK     ' : 'MISSING') + ' ' + m);
-  console.log('  ' + (base ? 'OK     ' : 'MISSING') + ' ' + MARK);
-  const all = vPresent.every(Boolean) && base;
-  console.log(all ? 'ALL PATCHED (v2)' : 'NOT PATCHED (v2)');
-  process.exit(all ? 0 : 1);
-}
-
-if (src.includes(MARK) && vPresent.every(Boolean)) {
-  console.log('ALREADY_PATCHED (v2 markers present)');
-  process.exit(0);
-}
-if (src.includes(MARK)) {
-  console.error('ERROR: v1 patch detected (marker present, v2 markers absent).');
-  console.error('       Run with --revert first to restore pristine, then re-apply.');
-  process.exit(2);
-}
-
-// —— 锚点（每处在 pristine 中必命中 1 次）——
-// A1：0.4.18+ 的 shell 记录带 temp 字段；0.4.8 无，用 A1n 回退
-function shellRecord(withTemp) {
-  return [
-    '\t\tconst shell = {',
-    '\t\t\thandle,',
-    ...(withTemp ? ['\t\t\ttemp,'] : []),
-    '\t\t\texited: false,',
-    '\t\t\tcursor: {',
-    '\t\t\t\tstdout: 0,',
-    '\t\t\t\tstderr: 0',
-    '\t\t\t},',
-    '\t\t\texitCode: null',
-    '\t\t};',
-  ].join('\n');
-}
-const mkR1 = (a) =>
-  a.replace(
-    '\t\t\texitCode: null\n',
-    '\t\t\texitCode: null,\n\t\t\tlastUsedAt: this.now(),\n\t\t\t/* B13 active-run lease v2: in-flight command count */\n\t\t\tactiveRuns: 0\n'
+export function defaultTargetPath(homeDir = os.homedir()) {
+  return path.join(
+    homeDir,
+    '.dsh',
+    'profiles',
+    'web',
+    'node_modules',
+    '@linxin666',
+    'dsh-win-bash',
+    'lib',
+    'index.js',
   );
-
-const A1t = shellRecord(true);
-const A1n = shellRecord(false);
-
-const A2 = `	async ensure(owner, runtime, cwd, signal) {
-		const existing = this.shells.get(owner);`;
-const R2 = `	async ensure(owner, runtime, cwd, signal) {
-		await this.sweepIdle(owner);
-		const existing = this.shells.get(owner);`;
-
-// A3：sweepIdle 方法插入点。
-//   0.4.19–0.4.22 结构：...ensure 前是 handshake 的 JSDoc `@returns the live shell record.`
-//   0.4.32 结构：ensure 前紧挨 runSerialized 的收尾（`\t\t}\n\t}\n\tasync ensure(...`）。
-const SWEEP_BODY = `	/**
-	 * Reclaim shells no command has used for DSH_WIN_BASH_IDLE_MS (default 30 min).
-	 *
-	 * The registry keys shells by the calling agent and releases them only on
-	 * \`agent/disposed\`, which Cordis emits when the owning FIBER is disposed —
-	 * a subagent that simply finishes never triggers it, so its shell outlives the
-	 * work for hours (measured: 19 shells / 522 MB, oldest 27.8 h; upstream 0.4.19
-	 * still ships no idle reclamation). Sweeping on ensure() bounds that leak without
-	 * changing ownership semantics: the calling owner's shell is never touched, and
-	 * a reclaimed shell costs one bash restart the next time its session needs it.
-	 *
-	 * B13 active-run lease v2: a shell with an in-flight command (activeRuns > 0) is
-	 * never a victim. Idleness is measured from the last completed command, so a
-	 * command that outlives DSH_WIN_BASH_IDLE_MS would otherwise be killed mid-run by
-	 * another owner's sweep.
-	 *
-	 * @param keep - the owner whose shell must survive this sweep.
-	 */
-	async sweepIdle(keep) {
-		if (this.shells.size === 0) return;
-		const idleMs = Number(process.env.DSH_WIN_BASH_IDLE_MS || 1800000) || 1800000;
-		const now = this.now();
-		const victims = [];
-		for (const [owner, shell] of [...this.shells]) {
-			if (owner === keep) continue;
-			if (shell.exited) { victims.push(owner); continue; }
-			if (typeof shell.activeRuns === "number" && shell.activeRuns > 0) continue;
-			const last = typeof shell.lastUsedAt === "number" ? shell.lastUsedAt : now;
-			if (now - last >= idleMs) victims.push(owner);
-		}
-		if (victims.length === 0) return;
-		for (const owner of victims) {
-			const shell = this.shells.get(owner);
-			this.shells.delete(owner);
-			if (shell !== void 0) await terminate(shell, "idle reclamation");
-		}
-		this.ctx?.logger?.debug?.(\`win-bash: reclaimed \${victims.length} idle shell(s)\`);
-	}
-`;
-const A3_old = `	* @returns the live shell record.
-	*/
-	async ensure(owner, runtime, cwd, signal) {`;
-const R3_old = `	* @returns the live shell record.
-	*/
-` + SWEEP_BODY + `	async ensure(owner, runtime, cwd, signal) {`;
-// 0.4.32：runSerialized 收尾 `\t\t}\n\t}\n\tasync ensure(`（for(;;) 闭合后紧接方法闭合）
-const A3_new = `		}
-	}
-	async ensure(owner, runtime, cwd, signal) {`;
-const R3_new = `		}
-	}
-` + SWEEP_BODY + `	async ensure(owner, runtime, cwd, signal) {`;
-
-// A4：run() 取租约。租约必须在 enter 循环体**之前的同步段**取得：sweepIdle 只会在
-// ensure()/其他命令的 await 边界运行，此处 activeRuns 已自增，故在跑命令不会被误回收。
-const A4 = `		const shell = await this.ensure(owner, runtime, cwd, budget.signal);
-		const marker = markerFor(randomUUID());`;
-const R4 = `		const shell = await this.ensure(owner, runtime, cwd, budget.signal);
-		/* B13 active-run lease v2: held for the whole command, released in the finally below */
-		shell.activeRuns = (typeof shell.activeRuns === "number" ? shell.activeRuns : 0) + 1;
-		try {
-		const marker = markerFor(randomUUID());`;
-
-// A5：run() 收尾——在完成结果分支里刷新 lastUsedAt 并复查身份/租约。
-const A5 = `			if (frame.outcome !== void 0) {
-				const result = complete(frame.outcome, stdout, stderr, budget);
-				resume();
-				return result;
-			}`;
-const R5 = `			if (frame.outcome !== void 0) {
-				const result = complete(frame.outcome, stdout, stderr, budget);
-				resume();
-				/* Recheck identity and active leases after every asynchronous termination */
-				if (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
-				return result;
-			}`;
-
-// A6（finally 收尾）：两种结构 —— 0.4.19–0.4.22 的 FIN_ANCHOR 带 ensure 的 JSDoc；
-//   0.4.32 是 `\t\t}\n\t}\n\tasync ensure(`。二选一，必须恰好命中 1。
-const FIN_BODY = `		} finally {
-			/* B13 active-run lease v2: release the lease on every exit path, and only
-			 * write lastUsedAt back if this shell record is still the owner's current one
-			 * (a reclaimed or replaced shell must not be resurrected by a stale reference). */
-			if (typeof shell.activeRuns === "number" && shell.activeRuns > 0) shell.activeRuns -= 1;
-			if (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
-		}`;
-const FIN_OLD_0419 = `	}
-	/**
-	* Get the owner's live shell, starting one when absent.`;
-const FIN_REPL_0419 = FIN_BODY + `
-	}
-	/**
-	* Get the owner's live shell, starting one when absent.`;
-const FIN_OLD_0432 = `		}
-	}
-	async ensure(owner, runtime, cwd, signal) {`;
-const FIN_REPL_0432 = `		}
-` + FIN_BODY + `
-	}
-	async ensure(owner, runtime, cwd, signal) {`;
-
-const hits = (a) => src.split(a).length - 1;
-
-// —— 先选形（都在原始 src 上判定，只读）——
-let a1, r1;
-if (hits(A1t) === 1) { a1 = A1t; r1 = mkR1(A1t); }
-else if (hits(A1n) === 1) { a1 = A1n; r1 = mkR1(A1n); }
-else {
-  console.error('ERROR: anchor "shell-record(A1)" matched ' + hits(A1t) + '/' + hits(A1n) + ' times (expected 1) — aborting, nothing written');
-  process.exit(1);
 }
 
-let a3, r3;
-if (hits(A3_old) === 1) { a3 = A3_old; r3 = R3_old; }
-else if (hits(A3_new) === 1) { a3 = A3_new; r3 = R3_new; }
-else {
-  console.error('ERROR: anchor "sweepIdle insert site (A3)" matched ' + hits(A3_old) + '/' + hits(A3_new) + ' times (expected 1) — aborting, nothing written');
-  process.exit(1);
-}
+export function parseCliArgs(argv) {
+  let checkOnly = false;
+  let revert = false;
+  let target;
 
-let a6, r6;
-if (hits(FIN_OLD_0419) === 1) { a6 = FIN_OLD_0419; r6 = FIN_REPL_0419; }
-else if (hits(FIN_OLD_0432) === 1) { a6 = FIN_OLD_0432; r6 = FIN_REPL_0432; }
-else {
-  console.error('ERROR: anchor "run-finally (A6)" matched ' + hits(FIN_OLD_0419) + '/' + hits(FIN_OLD_0432) + ' times (expected 1) — aborting, nothing written');
-  process.exit(1);
-}
-
-// 应用顺序：a6（run-finally）必须早于 a3（sweepIdle 插入点）。
-// 两者在 0.4.32 共享同一段文本（runSerialized 收尾 + async ensure），先插 sweepIdle
-// 会把 run-finally 的锚点切碎；先包 finally 再用 a3 插 sweepIdle 则互不干扰。
-let applied = 0;
-for (const [a, r, name] of [
-  [a1, r1, 'shell.lastUsedAt+activeRuns'],
-  [a6, r6, 'run-finally'],
-  [A2, R2, 'ensure->sweep'],
-  [a3, r3, 'sweepIdle(lease-aware)'],
-  [A4, R4, 'run-acquire-lease'],
-  [A5, R5, 'run-release-refresh'],
-]) {
-  const n = src.split(a).length - 1;
-  if (n !== 1) {
-    console.error(`ERROR: anchor "${name}" matched ${n} times (expected 1) — aborting, nothing written`);
-    process.exit(1);
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--check') {
+      checkOnly = true;
+    } else if (arg === '--revert') {
+      revert = true;
+    } else if (arg === '--target') {
+      if (target !== undefined) return { error: 'ERROR: --target specified more than once' };
+      const value = argv[++i];
+      if (!value || value.startsWith('-')) {
+        return { error: 'ERROR: --target requires a file path' };
+      }
+      target = value;
+    } else {
+      return { error: `ERROR: unknown argument: ${arg}` };
+    }
   }
-  src = src.replace(a, r);
-  applied++;
+
+  if (checkOnly && revert) {
+    return { error: 'ERROR: --check and --revert cannot be combined' };
+  }
+
+  return {
+    checkOnly,
+    revert,
+    target: target ? path.resolve(target) : defaultTargetPath(),
+  };
 }
 
-if (!src.includes(MARK) || !src.includes(VMARK[0]) || !src.includes(VMARK[1])) {
-  console.error('ERROR: sanity failed after edits — nothing written');
-  process.exit(1);
+function countOf(haystack, needle) {
+  return haystack.split(needle).length - 1;
 }
 
-fs.copyFileSync(TARGET, PRISTINE);
-fs.writeFileSync(TARGET, src);
-console.log(`APPLIED ${applied} anchors -> ${TARGET}`);
-console.log('pristine backup -> ' + PRISTINE);
+function countEol(haystack, lfPattern) {
+  const lf = countOf(haystack, lfPattern);
+  const crlfPattern = lfPattern.replace(/\n/g, '\r\n');
+  const crlf = crlfPattern === lfPattern ? 0 : countOf(haystack, crlfPattern);
+  return { lf, crlf, total: lf + crlf };
+}
+
+export function inspectSource(rawSrc) {
+  const results = [];
+
+  for (const edit of EDITS) {
+    const toCount = countEol(rawSrc, edit.to);
+    const legacyCount = edit.legacyTo ? countEol(rawSrc, edit.legacyTo) : { lf: 0, crlf: 0, total: 0 };
+    const fromCount = countEol(rawSrc, edit.from);
+    const presentKinds = (toCount.total > 0 ? 1 : 0) + (legacyCount.total > 0 ? 1 : 0) + (fromCount.total > 0 ? 1 : 0);
+
+    if (presentKinds > 1) {
+      results.push({ id: edit.id, state: 'CONFLICT' });
+      continue;
+    }
+    if (toCount.total === 1) {
+      results.push({ id: edit.id, state: 'PATCHED' });
+      continue;
+    }
+    if (toCount.total > 1) {
+      results.push({ id: edit.id, state: `AMBIGUOUS_PATCHED(${toCount.total})` });
+      continue;
+    }
+    if (legacyCount.total === 1) {
+      results.push({ id: edit.id, state: 'LEGACY' });
+      continue;
+    }
+    if (legacyCount.total > 1) {
+      results.push({ id: edit.id, state: `AMBIGUOUS_LEGACY(${legacyCount.total})` });
+      continue;
+    }
+    if (fromCount.total === 1) {
+      results.push({ id: edit.id, state: 'PENDING' });
+      continue;
+    }
+    if (fromCount.total > 1) {
+      results.push({ id: edit.id, state: `AMBIGUOUS(${fromCount.total})` });
+      continue;
+    }
+    if (rawSrc.includes(edit.marker)) {
+      results.push({ id: edit.id, state: 'MARKER_ONLY' });
+      continue;
+    }
+    results.push({ id: edit.id, state: 'MISSING' });
+  }
+
+  return {
+    allPatched: results.every((r) => r.state === 'PATCHED'),
+    results,
+  };
+}
+
+export function patchSource(rawSrc) {
+  const before = inspectSource(rawSrc);
+
+  if (before.allPatched) {
+    return { status: 'already_patched', allPending: false, output: rawSrc, results: before.results };
+  }
+
+  const bad = before.results.filter((r) => r.state !== 'PATCHED' && r.state !== 'LEGACY' && r.state !== 'PENDING');
+  if (bad.length > 0) {
+    return {
+      status: 'error',
+      exitCode: 2,
+      message: `${bad.length} hunk(s) could not be applied — nothing written.`,
+      results: before.results,
+    };
+  }
+
+  const allPending = before.results.every((r) => r.state === 'PENDING');
+  const hadLegacy = before.results.some((r) => r.state === 'LEGACY');
+
+  let out = rawSrc;
+  const applied = [];
+  for (const r of before.results) {
+    const edit = EDITS.find((e) => e.id === r.id);
+    if (r.state === 'PENDING') {
+      const match = countEol(out, edit.from);
+      if (match.total !== 1) {
+        return {
+          status: 'error',
+          exitCode: 2,
+          message: `sanity: anchor "${edit.id}" changed count during apply (${match.total}) — nothing written.`,
+          results: before.results,
+        };
+      }
+      const useCrlf = match.crlf === 1;
+      const needle = useCrlf ? edit.from.replace(/\n/g, '\r\n') : edit.from;
+      const replacement = useCrlf ? edit.to.replace(/\n/g, '\r\n') : edit.to;
+      out = out.replace(needle, () => replacement);
+      applied.push({ id: r.id, state: 'APPLIED' });
+    } else if (r.state === 'LEGACY') {
+      const match = countEol(out, edit.legacyTo);
+      if (match.total !== 1) {
+        return {
+          status: 'error',
+          exitCode: 2,
+          message: `sanity: legacy anchor "${edit.id}" changed count during upgrade (${match.total}) — nothing written.`,
+          results: before.results,
+        };
+      }
+      const useCrlf = match.crlf === 1;
+      const needle = useCrlf ? edit.legacyTo.replace(/\n/g, '\r\n') : edit.legacyTo;
+      const replacement = useCrlf ? edit.to.replace(/\n/g, '\r\n') : edit.to;
+      out = out.replace(needle, () => replacement);
+      applied.push({ id: r.id, state: 'UPGRADED' });
+    } else {
+      applied.push(r);
+    }
+  }
+
+  const after = inspectSource(out);
+  if (!after.allPatched) {
+    return {
+      status: 'error',
+      exitCode: 3,
+      message: 'sanity: post-edit check failed — nothing written.',
+      results: after.results,
+    };
+  }
+
+  const status = allPending ? 'applied' : hadLegacy ? 'upgraded' : 'repaired';
+  return {
+    status,
+    allPending,
+    output: out,
+    results: applied,
+  };
+}
+
+function inspectBackupPath(pristine) {
+  let st;
+  try {
+    st = fs.lstatSync(pristine);
+  } catch (err) {
+    if (err && err.code === 'ENOENT') return { exists: false };
+    return { error: `ERROR: cannot inspect backup ${pristine}: ${err.message}` };
+  }
+  if (st.isSymbolicLink() || !st.isFile()) {
+    return { error: `ERROR: backup path is not a regular file (refusing symlink/directory/special) -> ${pristine}` };
+  }
+  return { exists: true };
+}
+
+function atomicWriteFileSync(filePath, content, mode) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath);
+  const tmpPath = path.join(dir, `.${base}.tmp.${process.pid}.${crypto.randomBytes(8).toString('hex')}`);
+  const flags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL;
+  const buf = Buffer.isBuffer(content) ? content : Buffer.from(content, 'utf8');
+  let created = false;
+  let fd;
+  try {
+    fd = fs.openSync(tmpPath, flags, mode ?? 0o666);
+    created = true;
+    try {
+      fs.writeFileSync(fd, buf);
+    } finally {
+      fs.closeSync(fd);
+    }
+    if (mode !== undefined) {
+      fs.chmodSync(tmpPath, mode);
+    }
+    fs.renameSync(tmpPath, filePath);
+  } catch (err) {
+    if (created) {
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore temp cleanup failure after primary write error
+      }
+    }
+    throw err;
+  }
+}
+
+function resolveTargetFile(targetPath) {
+  if (!fs.existsSync(targetPath)) {
+    return { error: 'ERROR: target not found -> ' + targetPath };
+  }
+  const realPath = fs.realpathSync(targetPath);
+  const stat = fs.statSync(realPath);
+  if (!stat.isFile()) {
+    return { error: 'ERROR: target is not a regular file -> ' + targetPath };
+  }
+  return { realPath, mode: stat.mode & 0o777, nlink: stat.nlink, pristine: realPath + '.pristine-shell-gc' };
+}
+
+function main(argv = process.argv.slice(2)) {
+  const parsed = parseCliArgs(argv);
+  if (parsed.error) {
+    console.error(parsed.error);
+    return 1;
+  }
+
+  const resolved = resolveTargetFile(parsed.target);
+  if (resolved.error) {
+    console.error(resolved.error);
+    return 1;
+  }
+  const { realPath, mode, nlink, pristine } = resolved;
+
+  if (parsed.revert) {
+    const bak = inspectBackupPath(pristine);
+    if (bak.error) {
+      console.error(bak.error);
+      return 1;
+    }
+    if (!bak.exists) {
+      console.error('ERROR: no pristine backup at ' + pristine + ' — refusing to revert; nothing written');
+      return 1;
+    }
+    const backupBytes = fs.readFileSync(pristine);
+    atomicWriteFileSync(realPath, backupBytes, mode);
+    if (nlink > 1) {
+      console.log(`INFO: target had ${nlink} hard links; atomic rename broke the link so other linked copies (e.g. pnpm store) remain untouched.`);
+    }
+    console.log('REVERTED from ' + pristine);
+    return 0;
+  }
+
+  const rawBuf = fs.readFileSync(realPath);
+  let rawSrc;
+  try {
+    rawSrc = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(rawBuf);
+  } catch (err) {
+    console.error(`ERROR: target is not valid UTF-8 (${err.message}) -> ${realPath}`);
+    return 1;
+  }
+
+  if (parsed.checkOnly) {
+    const inspection = inspectSource(rawSrc);
+    for (const r of inspection.results) console.log(`  ${r.id.padEnd(25)} ${r.state}`);
+    const patched = inspection.results.filter((r) => r.state === 'PATCHED').length;
+    console.log(
+      inspection.allPatched
+        ? `ALL PATCHED (${patched}/${inspection.results.length})`
+        : `NOT FULLY PATCHED: ${patched}/${inspection.results.length} in place, ${inspection.results.length - patched} pending (dry-run: nothing written)`,
+    );
+    return inspection.allPatched ? 0 : 1;
+  }
+
+  const result = patchSource(rawSrc);
+  for (const r of result.results) console.log(`  ${r.id.padEnd(25)} ${r.state}`);
+
+  if (result.status === 'already_patched') {
+    console.log(`ALREADY_PATCHED (${result.results.length}/${result.results.length}) -> ${realPath}`);
+    return 0;
+  }
+  if (result.status === 'error') {
+    console.error('\n' + result.message);
+    return result.exitCode;
+  }
+
+  const bak = inspectBackupPath(pristine);
+  let backupNote;
+  if (result.allPending) {
+    if (bak.error) {
+      console.error(bak.error);
+      return 1;
+    }
+    if (!bak.exists) {
+      atomicWriteFileSync(pristine, rawBuf, mode);
+      backupNote = 'pristine -> ' + pristine;
+    } else {
+      if (!fs.readFileSync(pristine).equals(rawBuf)) {
+        console.warn('WARN: existing backup differs from current target; preserving backup -> ' + pristine);
+      }
+      backupNote = 'pristine backup preserved -> ' + pristine;
+    }
+  } else if (bak.error) {
+    console.warn(`WARN: ${bak.error}; leaving backup untouched`);
+    backupNote = 'pristine backup untouched (inspection error) -> ' + pristine;
+  } else if (bak.exists) {
+    backupNote = 'pristine backup preserved -> ' + pristine;
+  } else {
+    console.warn('WARN: target was not pristine; skipping backup creation -> ' + pristine);
+    backupNote = 'pristine backup NOT created (target was not pristine) -> ' + pristine;
+  }
+
+  atomicWriteFileSync(realPath, result.output, mode);
+  if (nlink > 1) {
+    console.log(`INFO: target had ${nlink} hard links; atomic rename broke the link so other linked copies (e.g. pnpm store) remain untouched.`);
+  }
+  if (result.status === 'upgraded') {
+    console.log('\nUPGRADED ' + realPath);
+  } else if (result.status === 'repaired') {
+    console.log('\nREPAIRED ' + realPath);
+  } else {
+    console.log('\nWRITTEN ' + realPath);
+  }
+  console.log(backupNote);
+  return 0;
+}
+
+function isMainModule() {
+  if (!process.argv[1]) return false;
+  try {
+    return fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainModule()) {
+  process.exit(main());
+}

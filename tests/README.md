@@ -33,3 +33,11 @@ and compatibility regressions against existing A19/A20/A21 scripts in isolated t
 `node --test tests/conversation-first-rc3.test.mjs`. It covers the live minified
 `apply-conversation-first-rc3.mjs` script (runtime behavior, strict exact-code `--check`,
 binary-safe `--revert`, legacy `A17d` upgrade, CRLF, mode/symlink preservation).
+
+`tests/shell-gc-0.4.32.test.mjs` also runs fully offline (no external tarballs):
+`node --test tests/shell-gc-0.4.32.test.mjs`. It covers the live
+`apply-shell-gc-0.4.32.mjs` script (old-fails/new-passes concurrency proofs for
+pre-`ensure` lease, `sweepIdle` async recheck, sticky `gcUncertain`, and finite
+positive `DSH_WIN_BASH_IDLE_MS`; reference-diff parity; hardlink breaking;
+strict `--check`/`CONFLICT`; legacy 0.4.32 upgrade; atomic `--revert`; UTF-8/BOM/EOL
+and backup safety guards).

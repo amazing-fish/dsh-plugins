@@ -28,39 +28,58 @@ abort/timeout and explicit disposal behaviour remain unchanged.
 
 `@linxin666/dsh-win-bash@0.4.32` replaced the single-shell class with a pool
 keyed by owner and split `run()` into `run` + `runSerialized` (the per-owner
-serial queue). The port lives in **`apply-shell-gc-0.4.32.mjs`** (the old
-script refuses this shape). Reference diff `shell-gc@0.4.32.patch`: 4 hunks,
-+55/-1, marker `B13 active-run lease v2`.
+serial queue). The hardened port lives in **`apply-shell-gc-0.4.32.mjs`** (the
+old script refuses this shape). Reference diff `shell-gc@0.4.32.patch`: 4 hunks,
+marker `B13 active-run lease v2 (0.4.32)`.
 
-What it does in the 0.4.32 source:
+What it does in the 0.4.32 source (true v2 semantics restored):
 
-- shell records gain `lastUsedAt: Date.now()` and `activeRuns: 0`;
+- shell records gain `lastUsedAt: this.now()`;
+- inside `runSerialized`, acquires a per-owner lease in a lazily initialized
+  `this.activeRuns` `Map` **before** `await this.ensure(...)` can yield to
+  another owner, avoiding an unverified class-field anchor;
+- sets `commandFinished = true` once `frame.outcome !== void 0` so post-outcome
+  serialization failures do not mark a shell uncertain;
+- catches I/O failures before completion on live shells and sets sticky
+  `shell.gcUncertain = true` (reclaimed only after `shell.exited` becomes true);
+- in `finally`, decrements/deletes the owner lease and refreshes `lastUsedAt`
+  only if `this.shells.get(owner) === shell`;
 - `ensure(owner, …)` starts with `await this.sweepIdle(owner);` — idle and
   exited shells are reclaimed on demand, skipping the caller's own shell;
-- new `async sweepIdle(keep)`: scans the pool for shells with
-  `activeRuns === 0` and no activity beyond `idleMs` (env
-  `DSH_WIN_BASH_IDLE_MS`, default 1800000 ms), collects the victims first, then
-  terminates each with reason `'idle reclamation'`;
-- inside `runSerialized`: after `ensure`, increments
-  `shell.activeRuns = (typeof shell.activeRuns === "number" ? shell.activeRuns : 0) + 1`
-  and wraps the rest in `try { … } finally { shell.activeRuns -= 1; }`;
-- on completion it rechecks identity and active leases after every asynchronous
-  termination and only then refreshes `shell.lastUsedAt`.
-
-The 0.4.32 variant has no `gcUncertain` bookkeeping (simpler than the
-historical Map-based lease); the active-run lease and termination recheck are
-the load-bearing parts.
+- `async sweepIdle(keep)`: validates `DSH_WIN_BASH_IDLE_MS` as a finite positive
+  number (falling back to 1800000 ms on `-1`, `0`, `NaN`, `Infinity`, or empty
+  string), checks owner/lease/identity/`gcUncertain`/idle synchronously right
+  before deleting each entry and awaiting `terminate(shell, "idle reclamation")`,
+  eliminating the earlier two-pass TOCTOU window where replacement or newly
+  active shells could be killed.
 
 ```powershell
-node apply-shell-gc-0.4.32.mjs --check     # read-only; MARK + both VMARKs present -> ALL PATCHED
-node apply-shell-gc-0.4.32.mjs             # apply (default %USERPROFILE%\.dsh\profiles\web\node_modules\@linxin666\dsh-win-bash\lib\index.js)
-node apply-shell-gc-0.4.32.mjs --revert    # restore from the script's backup
+node apply-shell-gc-0.4.32.mjs --check [--target <file>]  # read-only; exact code + CONFLICT/LEGACY check
+node apply-shell-gc-0.4.32.mjs [--target <file>]          # apply or in-place upgrade from legacy 0.4.32
+node apply-shell-gc-0.4.32.mjs --revert [--target <file>] # atomic byte-safe restore from .pristine-shell-gc
 ```
 
-Unlike the historical script this one has no `--target` option and no module
-exports: the target is the default global profile path, the pristine copy is
-written next to it as `index.js.pristine-shell-gc`. `--check` on the source
-machine (2026-12-26, win-bash 0.4.32, core 0.3.0-rc.4): ALL PATCHED (v2).
+CLI and filesystem safety guarantees:
+
+- accepts `--target <file>` (default:
+  `%USERPROFILE%\.dsh\profiles\web\node_modules\@linxin666\dsh-win-bash\lib\index.js`),
+  rejects `--check --revert`, missing/duplicate/unknown arguments, and directory
+  targets;
+- decodes strictly with UTF-8 fatal mode while preserving leading BOM bytes and
+  leaving unrelated line endings untouched (per-hunk LF/CRLF matching);
+- checks all 4 hunks simultaneously for `PATCHED` / `LEGACY` / `PENDING` /
+  `CONFLICT` / `MARKER_ONLY` / `MISSING` / `AMBIGUOUS*(n)` and supports in-place
+  upgrade from the earlier 0.4.32 patch without overwriting `.pristine-shell-gc`;
+- creates `.pristine-shell-gc` only on fully pristine `4/4 PENDING` targets,
+  validating regular-file backup paths with `lstatSync` (rejecting symlinks,
+  directories, and special files);
+- writes via same-directory `openSync(O_EXCL)` random temp file + `renameSync`
+  (both apply and `--revert`), automatically breaking pnpm NTFS/POSIX hardlinks
+  so linked store cache copies are not mutated further (and logging an `INFO:`
+  note when `nlink > 1`). Historical `--check` on the source machine
+  (2026-12-26, win-bash 0.4.32, core 0.3.0-rc.4): pre-hardening 0.4.32 patch
+  (detected as `4/4 LEGACY` by this hardened script; live file had `nlink === 2`
+  linked to the pnpm store from the prior in-place write on 2026-12-21).
 
 ## Historical: 0.4.8 / 0.4.18 script
 
@@ -79,16 +98,20 @@ assert that state is safe.
 ## Apply / inspect / rollback caveats
 
 No command in this tool restarts the host or terminates a live process. Adoption
-by a running host remains a separate deployment step. A file timestamp preceding
-host startup alone does not prove the resolved module was loaded.
+by a running host remains a separate deployment step (maintenance-window restart
+of `dsh web`). A file timestamp preceding host startup alone does not prove the
+resolved module was loaded.
 
 ## Evidence and scope
 
-Reference diffs are generated against official npm 0.4.8 / 0.4.18 tarballs with
-verified SHA-512, and source SHA-256 recorded in `tests/win-bash-fixtures.json`.
-See [regression instructions](../../tests/README.md). These tests use real class
-code with simulated process/clock seams; they are not Windows E2E or a claim that
-any real task was interrupted. TEMP-directory cleanup fixed upstream is distinct
-from shell-process reclamation and remains untouched. The 0.4.32 port has no
-separate simulated suite in this repo; its evidence is the anchored
-`--check` against the installed 0.4.32 `lib/index.js` plus the reference diff.
+Reference diffs for 0.4.8 / 0.4.18 are generated against official npm tarballs
+with verified SHA-512, and source SHA-256 recorded in `tests/win-bash-fixtures.json`.
+See [regression instructions](../../tests/README.md). The hardened 0.4.32 port
+is covered offline (zero external tarballs) by `tests/shell-gc-0.4.32.test.mjs`,
+including old-fails/new-passes concurrency proofs (pre-`ensure` lease, `sweepIdle`
+async recheck, sticky `gcUncertain`, finite positive `DSH_WIN_BASH_IDLE_MS`),
+reference-diff parity, hardlink isolation, strict `--check`, legacy upgrade,
+and atomic `--revert`. These tests use simulated subprocess/clock seams; they
+are not Windows E2E or a claim that any real task was interrupted. TEMP-directory
+cleanup fixed upstream is distinct from shell-process reclamation and remains
+untouched.

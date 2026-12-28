@@ -1,88 +1,82 @@
 --- a/@linxin666/dsh-win-bash/lib/index.js
 +++ b/@linxin666/dsh-win-bash/lib/index.js
-@@ -1173,6 +1173,9 @@
+@@ -1173,6 +1173,12 @@
  	}
  	async runSerialized(owner, runtime, cwd, command, budget) {
- 		const shell = await this.ensure(owner, runtime, cwd, budget.signal);
-+		/* B13 active-run lease v2: held for the whole command, released in the finally below */
-+		shell.activeRuns = (typeof shell.activeRuns === "number" ? shell.activeRuns : 0) + 1;
+-		const shell = await this.ensure(owner, runtime, cwd, budget.signal);
++		/* B13 active-run lease v2 (0.4.32): acquire before ensure() can yield to another owner */
++		const activeRuns = this.activeRuns ?? (this.activeRuns = new Map());
++		activeRuns.set(owner, (activeRuns.get(owner) ?? 0) + 1);
++		let shell;
++		let commandFinished = false;
 +		try {
++		shell = await this.ensure(owner, runtime, cwd, budget.signal);
  		const marker = markerFor(randomUUID());
  		const stdout = new StreamTail("stdout", shell.cursor.stdout);
  		const stderr = new StreamTail("stderr", shell.cursor.stderr);
-@@ -1199,6 +1202,8 @@
+@@ -1199,6 +1205,7 @@
  			if (frame.outcome !== void 0) {
++				commandFinished = true;
  				const result = complete(frame.outcome, stdout, stderr, budget);
  				resume();
-+				/* Recheck identity and active leases after every asynchronous termination */
-+				if (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
  				return result;
  			}
  			if (shell.exited) {
-@@ -1249,8 +1254,54 @@
+@@ -1249,8 +1256,46 @@
  				setTimeout(resolve, POLL_INTERVAL_MS);
  			});
  		}
++		} catch (error) {
++			/* B13 active-run lease v2: failed I/O does not prove the command stopped */
++			if (shell !== void 0 && this.shells.get(owner) === shell && !commandFinished && !shell.exited) shell.gcUncertain = true;
++			throw error;
 +		} finally {
-+			/* B13 active-run lease v2: release the lease on every exit path, and only
-+			 * write lastUsedAt back if this shell record is still the owner's current one
-+			 * (a reclaimed or replaced shell must not be resurrected by a stale reference). */
-+			if (typeof shell.activeRuns === "number" && shell.activeRuns > 0) shell.activeRuns -= 1;
-+			if (this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
++			const remaining = (activeRuns.get(owner) ?? 1) - 1;
++			if (remaining > 0) activeRuns.set(owner, remaining);
++			else activeRuns.delete(owner);
++			/* B13 active-run lease v2: release lease and refresh only if still owner's current shell */
++			if (shell !== void 0 && this.shells.get(owner) === shell) shell.lastUsedAt = this.now();
 +		}
 +	}
 +	/**
 +	 * Reclaim shells no command has used for DSH_WIN_BASH_IDLE_MS (default 30 min).
-+	 *
-+	 * The registry keys shells by the calling agent and releases them only on
-+	 * `agent/disposed`, which Cordis emits when the owning FIBER is disposed —
-+	 * a subagent that simply finishes never triggers it, so its shell outlives the
-+	 * work for hours (measured: 19 shells / 522 MB, oldest 27.8 h; upstream 0.4.19
-+	 * still ships no idle reclamation). Sweeping on ensure() bounds that leak without
-+	 * changing ownership semantics: the calling owner's shell is never touched, and
-+	 * a reclaimed shell costs one bash restart the next time its session needs it.
-+	 *
-+	 * B13 active-run lease v2: a shell with an in-flight command (activeRuns > 0) is
-+	 * never a victim. Idleness is measured from the last completed command, so a
-+	 * command that outlives DSH_WIN_BASH_IDLE_MS would otherwise be killed mid-run by
-+	 * another owner's sweep.
-+	 *
++	 * B13 active-run lease v2 (0.4.32): Recheck identity and active leases after every asynchronous termination.
 +	 * @param keep - the owner whose shell must survive this sweep.
 +	 */
 +	async sweepIdle(keep) {
 +		if (this.shells.size === 0) return;
-+		const idleMs = Number(process.env.DSH_WIN_BASH_IDLE_MS || 1800000) || 1800000;
-+		const now = this.now();
-+		const victims = [];
++		const configured = Number(process.env.DSH_WIN_BASH_IDLE_MS ?? 1800000);
++		const idleMs = Number.isFinite(configured) && configured > 0 ? configured : 1800000;
++		let reclaimed = 0;
 +		for (const [owner, shell] of [...this.shells]) {
-+			if (owner === keep) continue;
-+			if (shell.exited) { victims.push(owner); continue; }
-+			if (typeof shell.activeRuns === "number" && shell.activeRuns > 0) continue;
-+			const last = typeof shell.lastUsedAt === "number" ? shell.lastUsedAt : now;
-+			if (now - last >= idleMs) victims.push(owner);
-+		}
-+		if (victims.length === 0) return;
-+		for (const owner of victims) {
-+			const shell = this.shells.get(owner);
++			if (owner === keep || (this.activeRuns?.get(owner) ?? 0) > 0 || this.shells.get(owner) !== shell) continue;
++			if (shell.gcUncertain && !shell.exited) continue;
++			const last = shell.lastUsedAt;
++			if (!shell.exited && (!Number.isFinite(last) || !(this.now() - last >= idleMs))) continue;
++			/* Deletion is synchronous with the eligibility check. Never delete a replaced or newly active record. */
 +			this.shells.delete(owner);
-+			if (shell !== void 0) await terminate(shell, "idle reclamation");
++			try {
++				await terminate(shell, "idle reclamation");
++				reclaimed++;
++			} catch (err) {
++				this.ctx?.logger?.warn?.(`win-bash: idle reclamation terminate failed: ${err?.message ?? err}`);
++			}
 +		}
-+		this.ctx?.logger?.debug?.(`win-bash: reclaimed ${victims.length} idle shell(s)`);
++		if (reclaimed > 0) this.ctx?.logger?.debug?.(`win-bash: reclaimed ${reclaimed} idle shell(s)`);
  	}
  	async ensure(owner, runtime, cwd, signal) {
 +		await this.sweepIdle(owner);
  		const existing = this.shells.get(owner);
  		if (existing !== void 0 && !existing.exited) return existing;
  		if (existing !== void 0) this.shells.delete(owner);
-@@ -1280,7 +1331,10 @@
+@@ -1280,7 +1325,9 @@
  				stdout: 0,
  				stderr: 0
  			},
 -			exitCode: null
 +			exitCode: null,
-+			lastUsedAt: this.now(),
-+			/* B13 active-run lease v2: in-flight command count */
-+			activeRuns: 0
++			/* B13 active-run lease v2: initial activity timestamp */
++			lastUsedAt: this.now()
  		};
  		const markExited = (outcome) => {
  			shell.exitCode = outcome.exitCode;

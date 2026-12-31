@@ -41,3 +41,10 @@ pre-`ensure` lease, `sweepIdle` async recheck, sticky `gcUncertain`, and finite
 positive `DSH_WIN_BASH_IDLE_MS`; reference-diff parity; hardlink breaking;
 strict `--check`/`CONFLICT`; legacy 0.4.32 upgrade; atomic `--revert`; UTF-8/BOM/EOL
 and backup safety guards).
+
+`tests/session-activity.test.mjs` also runs fully offline (no external tarballs):
+`node --test tests/session-activity.test.mjs`. It covers the hardened
+`apply-session-activity.mjs` script (runtime semantics, reference-diff parity,
+`A8-R1` marker-only/`stateVersion: 2`/cross-package atomicity regressions,
+real `--revert`, `O_EXCL` backup hygiene, hardlink breaking, strict `--dsh-root`,
+UTF-8/BOM/CRLF, symlink/mode, and `CONFLICT`/`AMBIGUOUS*` checks).

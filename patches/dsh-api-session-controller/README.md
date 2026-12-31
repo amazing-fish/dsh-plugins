@@ -45,18 +45,20 @@ index are then rebuilt from session logs on demand.
 ### Usage
 
 ```bash
-node apply-session-activity.mjs --check          # read-only, both targets
-node apply-session-activity.mjs                  # apply (default: ~/npm-global/.../dsh root)
-node apply-session-activity.mjs --dsh-root <dir> # explicit @deepseek-ai/dsh directory
-node apply-session-activity.mjs --revert         # restore both targets from .pristine-* backups
+node apply-session-activity.mjs --check [--dsh-root <dir>]  # read-only, both targets
+node apply-session-activity.mjs [--dsh-root <dir>]          # cross-package atomic apply / upgrade
+node apply-session-activity.mjs --revert [--dsh-root <dir>] # atomic restore of both targets from .pristine-session-activity
 ```
 
-The script accepts `--dsh-root`, is idempotent and treats a half-applied file
-(one hunk only, or a hand-edited marker) as recoverable. `heal-session-activity.py`
-is a standalone remediation for rows that stayed frozen before the patch: it
-reads `.jsonl.zstd` and plain `.jsonl` session logs and rewrites only the
-projection's `lastPromptAt`, never `ver`/`seq`. Then **restart `dsh web`** —
-both are host-side modules loaded once at process start.
+Safety guarantees and boundaries:
+
+- Explicit `--dsh-root <dir>` never falls back silently to global installs; auto-detection requires both targets under the same `@deepseek-ai/dsh` root.
+- `--check` validates exact code across all 3 hunks (`PATCHED` / `LEGACY` / `PENDING` / `CONFLICT` / `MARKER_ONLY` / `MISSING` / `AMBIGUOUS*(n)`), rejecting Tab-comment marker-only fake greens, `stateVersion: 2`, and `schedule`-only predicates without `goal`; legacy states upgrade in place to canonical `2026-12-12` (`stateVersion: 3` + `goal`).
+- Writes run in two phases across both packages (preflight + writability + `openSync(O_CREAT|O_EXCL)` staged temp files + exclusive `.pristine-session-activity` backups only for fully `PENDING` files + rename with rollback on partial failure), decoding UTF-8 strictly while preserving BOM, per-hunk LF/CRLF, file modes, and symlinks, and automatically breaking pnpm hard links.
+- `continuation.ts` (`A8-admitted`) governs manual continuation eligibility and is intentionally excluded from `apply-session-activity.mjs`.
+- Covered offline (zero external tarballs) by `tests/session-activity.test.mjs`.
+- `heal-session-activity.py` is a standalone legacy remediation for rows frozen before the patch (**do NOT run it while `dsh web` is running** — it races with the live host and uses non-atomic writes).
+- After applying or reverting, **restart `dsh web`** — both targets are host-side modules loaded once at process start.
 
 ### Behaviour change (accepted)
 
